@@ -18,8 +18,10 @@ use bevy_render::{
     material_bind_groups::{MaterialBindingId, RenderMaterialBindings},
     render_resource::StorageBuffer,
     sync_world::MainEntity,
+    view::RenderOrigin,
     MainWorld,
 };
+use bevy_math::Vec3;
 use bevy_transform::components::GlobalTransform;
 use core::ops::DerefMut;
 
@@ -44,6 +46,11 @@ pub struct InstanceManager {
     pub instance_bvh_root_nodes: StorageBuffer<Vec<u32>>,
     /// Per-view per-instance visibility bit. Used for [`RenderLayers`] and [`NotShadowCaster`] support.
     pub view_instance_visibility: EntityHashMap<StorageBuffer<Vec<u32>>>,
+    /// The [`RenderOrigin`] of this frame. The instances' transforms are
+    /// uploaded about it, as every other mesh's are for the views that use
+    /// it, which are all the views a meshlet mesh is drawn in (3D cameras
+    /// and shadow views).
+    pub render_origin: Vec3,
 
     /// Next material ID available.
     next_material_id: u32,
@@ -81,6 +88,7 @@ impl InstanceManager {
                 buffer
             },
             view_instance_visibility: EntityHashMap::default(),
+            render_origin: Vec3::ZERO,
 
             next_material_id: 0,
             material_id_lookup: HashMap::default(),
@@ -117,7 +125,8 @@ impl InstanceManager {
             world_from_local: transform.into(),
             previous_world_from_local: previous_transform.into(),
             flags: flags.bits(),
-        };
+        }
+        .about(self.render_origin);
 
         let mesh_material = mesh_material_ids.mesh_material(instance);
         let mesh_material_binding_id = if let Some(mesh_material) = mesh_material {
@@ -214,6 +223,7 @@ pub fn extract_meshlet_mesh_entities(
                 Res<AssetServer>,
                 ResMut<Assets<MeshletMesh>>,
                 MessageReader<AssetEvent<MeshletMesh>>,
+                Option<Res<RenderOrigin>>,
             )>,
         >,
     >,
@@ -224,11 +234,12 @@ pub fn extract_meshlet_mesh_entities(
         *system_state = Some(SystemState::new(&mut main_world));
     }
     let system_state = system_state.as_mut().unwrap();
-    let (instances_query, asset_server, mut assets, mut asset_events) =
+    let (instances_query, asset_server, mut assets, mut asset_events, render_origin) =
         system_state.get_mut(&mut main_world).unwrap();
 
     // Reset per-frame data
     instance_manager.reset(render_entities);
+    instance_manager.render_origin = RenderOrigin::for_view(render_origin.as_deref(), true);
 
     // Free GPU buffer space for any modified or dropped MeshletMesh assets
     for asset_event in asset_events.read() {
