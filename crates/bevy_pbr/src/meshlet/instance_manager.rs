@@ -4,7 +4,7 @@ use crate::{
     RenderMaterialInstances,
 };
 use bevy_asset::{AssetEvent, AssetServer, Assets, UntypedAssetId};
-use bevy_camera::visibility::RenderLayers;
+use bevy_camera::visibility::{InheritedVisibility, RenderLayers};
 use bevy_ecs::{
     entity::{Entities, Entity, EntityHashMap},
     message::MessageReader,
@@ -210,6 +210,7 @@ pub fn extract_meshlet_mesh_entities(
                     Option<&RenderLayers>,
                     Has<NotShadowReceiver>,
                     Has<NotShadowCaster>,
+                    Option<&InheritedVisibility>,
                 )>,
                 Res<AssetServer>,
                 ResMut<Assets<MeshletMesh>>,
@@ -247,8 +248,15 @@ pub fn extract_meshlet_mesh_entities(
         render_layers,
         not_shadow_receiver,
         not_shadow_caster,
+        inherited_visibility,
     ) in &instances_query
     {
+        // A hidden instance (`Visibility::Hidden`, or under a hidden parent) is
+        // left out: culled and rasterized in every view, it cost as much as a
+        // shown one.
+        if inherited_visibility.is_some_and(|visibility| !visibility.get()) {
+            continue;
+        }
         // Skip instances with an unloaded MeshletMesh asset
         // TODO: This is a semi-expensive check
         if asset_server.is_managed(meshlet_mesh.id())
