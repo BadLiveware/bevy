@@ -754,6 +754,8 @@ bitflags::bitflags! {
         const NO_FRUSTUM_CULLING          = 1 << 28;
         const SHADOW_RECEIVER             = 1 << 29;
         const TRANSMITTED_SHADOW_RECEIVER = 1 << 30;
+        /// A meshlet mesh drawn from both sides (`MeshletTwoSided`).
+        const MESHLET_TWO_SIDED           = 1 << 26;
         // Indicates the sign of the determinant of the 3x3 model matrix. If the sign is positive,
         // then the flag should be set, else it should not be set.
         const SIGN_DETERMINANT_MODEL_3X3  = 1 << 31;

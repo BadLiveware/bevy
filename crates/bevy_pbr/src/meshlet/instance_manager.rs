@@ -1,4 +1,4 @@
-use super::{meshlet_mesh_manager::MeshletMeshManager, MeshletMesh, MeshletMesh3d};
+use super::{meshlet_mesh_manager::MeshletMeshManager, MeshletMesh, MeshletMesh3d, MeshletTwoSided};
 use crate::{
     meshlet::asset::MeshletAabb, MeshFlags, MeshTransforms, MeshUniform, PreviousGlobalTransform,
     RenderMaterialInstances,
@@ -101,6 +101,7 @@ impl InstanceManager {
         render_material_bindings: &RenderMaterialBindings,
         not_shadow_receiver: bool,
         not_shadow_caster: bool,
+        two_sided: bool,
     ) {
         // Build a MeshUniform for the instance
         let transform = transform.affine();
@@ -112,6 +113,9 @@ impl InstanceManager {
         };
         if transform.matrix3.determinant().is_sign_positive() {
             flags |= MeshFlags::SIGN_DETERMINANT_MODEL_3X3;
+        }
+        if two_sided {
+            flags |= MeshFlags::MESHLET_TWO_SIDED;
         }
         let transforms = MeshTransforms {
             world_from_local: transform.into(),
@@ -210,6 +214,7 @@ pub fn extract_meshlet_mesh_entities(
                     Option<&RenderLayers>,
                     Has<NotShadowReceiver>,
                     Has<NotShadowCaster>,
+                    Has<MeshletTwoSided>,
                 )>,
                 Res<AssetServer>,
                 ResMut<Assets<MeshletMesh>>,
@@ -247,6 +252,7 @@ pub fn extract_meshlet_mesh_entities(
         render_layers,
         not_shadow_receiver,
         not_shadow_caster,
+        two_sided,
     ) in &instances_query
     {
         // Skip instances with an unloaded MeshletMesh asset
@@ -274,6 +280,7 @@ pub fn extract_meshlet_mesh_entities(
             &render_material_bindings,
             not_shadow_receiver,
             not_shadow_caster,
+            two_sided,
         );
     }
 }

@@ -15,7 +15,7 @@ import package::{
     render::{
         mesh_view_bindings::view,
         mesh_functions::mesh_position_local_to_world,
-        mesh_types::Mesh,
+        mesh_types::{Mesh, MESH_FLAGS_MESHLET_TWO_SIDED_BIT},
         view_transformations::{position_world_to_clip, frag_coord_to_ndc},
     },
 };
@@ -137,11 +137,17 @@ fn resolve_vertex_output(frag_coord: vec4<f32>) -> VertexOutput {
     let ddx_world_position = world_positions_camera_relative * partial_derivatives.ddx;
     let ddy_world_position = world_positions_camera_relative * partial_derivatives.ddy;
 
-    let world_normal = mat3x3(
+    var world_normal = mat3x3(
         normal_local_to_world(vertex_0.normal, &instance_uniform),
         normal_local_to_world(vertex_1.normal, &instance_uniform),
         normal_local_to_world(vertex_2.normal, &instance_uniform),
     ) * partial_derivatives.barycentrics;
+    // A mesh drawn from both sides (`MeshletTwoSided`) seen from its back: its
+    // normal turned to face the view, as a two-sided material's is.
+    if (instance_uniform.flags & MESH_FLAGS_MESHLET_TWO_SIDED_BIT) != 0u
+        && dot(world_normal, view.world_position - world_position.xyz) < 0.0 {
+        world_normal = -world_normal;
+    }
 
     let uv = mat3x2(vertex_0.uv, vertex_1.uv, vertex_2.uv) * partial_derivatives.barycentrics;
     let ddx_uv = mat3x2(vertex_0.uv, vertex_1.uv, vertex_2.uv) * partial_derivatives.ddx;

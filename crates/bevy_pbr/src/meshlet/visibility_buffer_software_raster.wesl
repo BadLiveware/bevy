@@ -18,6 +18,7 @@ import package::{
     },
     render::{
         mesh_functions::mesh_position_local_to_world,
+        mesh_types::MESH_FLAGS_MESHLET_TWO_SIDED_BIT,
         view_transformations::ndc_to_uv,
     },
 };
@@ -73,12 +74,20 @@ fn rasterize_cluster(
     let index_ids = meshlet.start_index_id + (triangle_id * 3u) + vec3(0u, 1u, 2u);
     let vertex_ids = vec3(get_meshlet_vertex_id(index_ids[0]), get_meshlet_vertex_id(index_ids[1]), get_meshlet_vertex_id(index_ids[2]));
     let vertex_0 = viewport_vertices[vertex_ids[2]];
-    let vertex_1 = viewport_vertices[vertex_ids[1]];
-    let vertex_2 = viewport_vertices[vertex_ids[0]];
+    var vertex_1 = viewport_vertices[vertex_ids[1]];
+    var vertex_2 = viewport_vertices[vertex_ids[0]];
     let packed_ids = (cluster_id << 7u) | triangle_id;
 
-    // Backface culling
-    let triangle_double_area = edge_function(vertex_0.xy, vertex_1.xy, vertex_2.xy);
+    // Backface culling, but for a mesh drawn from both sides (`MeshletTwoSided`), as
+    // the hardware rasterizer draws every mesh: a triangle turned away is drawn the
+    // other way round.
+    var triangle_double_area = edge_function(vertex_0.xy, vertex_1.xy, vertex_2.xy);
+    if (instance_uniform.flags & MESH_FLAGS_MESHLET_TWO_SIDED_BIT) != 0u && triangle_double_area < 0.0 {
+        let swapped = vertex_1;
+        vertex_1 = vertex_2;
+        vertex_2 = swapped;
+        triangle_double_area = -triangle_double_area;
+    }
     if triangle_double_area <= 0.0 { return; }
 
     // Setup triangle gradients
