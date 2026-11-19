@@ -584,6 +584,14 @@ pub fn prepare_meshlet_per_frame_resources(
         .store(false, core::sync::atomic::Ordering::Relaxed);
 
     if instance_manager.scene_instance_count == 0 {
+        // No meshlet instance at all: no view has a visibility buffer to
+        // make (what views were given in a frame that had some would
+        // otherwise stay, and be rasterized again, every frame).
+        for (view_entity, ..) in &views {
+            commands
+                .entity(view_entity)
+                .remove::<(MeshletViewResources, MeshletViewBindGroups)>();
+        }
         return;
     }
 
