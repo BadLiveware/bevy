@@ -429,7 +429,11 @@ fn first_cull(
             view_offset,
             previous_view_offset,
             first_bvh_cull_pipeline,
-            &[ping as u32, meshlet_view_resources.rightmost_slot],
+            &[
+                ping as u32,
+                meshlet_view_resources.rightmost_slot,
+                meshlet_view_resources.lod_error_pixels.to_bits(),
+            ],
         )
         .dispatch_workgroups_indirect(
             if ping {
@@ -468,7 +472,10 @@ fn first_cull(
         view_offset,
         previous_view_offset,
         first_meshlet_cull_pipeline,
-        &[meshlet_view_resources.rightmost_slot],
+        &[
+            meshlet_view_resources.rightmost_slot,
+            meshlet_view_resources.lod_error_pixels.to_bits(),
+        ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.front_meshlet_cull_dispatch, 0);
     remap_1d_to_2d(
@@ -515,7 +522,11 @@ fn second_cull(
             view_offset,
             previous_view_offset,
             second_bvh_cull_pipeline,
-            &[ping as u32, meshlet_view_resources.rightmost_slot],
+            &[
+                ping as u32,
+                meshlet_view_resources.rightmost_slot,
+                meshlet_view_resources.lod_error_pixels.to_bits(),
+            ],
         )
         .dispatch_workgroups_indirect(
             if ping {
@@ -536,7 +547,10 @@ fn second_cull(
         view_offset,
         previous_view_offset,
         second_meshlet_cull_pipeline,
-        &[meshlet_view_resources.rightmost_slot],
+        &[
+            meshlet_view_resources.rightmost_slot,
+            meshlet_view_resources.lod_error_pixels.to_bits(),
+        ],
     );
     pass.dispatch_workgroups_indirect(&meshlet_view_resources.back_meshlet_cull_dispatch, 0);
     remap_1d_to_2d(

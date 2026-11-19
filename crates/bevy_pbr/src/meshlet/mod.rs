@@ -59,13 +59,15 @@ use bevy_ecs::{
     component::Component,
     entity::Entity,
     query::Has,
-    reflect::ReflectComponent,
+    reflect::{ReflectComponent, ReflectResource},
+    resource::Resource,
     schedule::IntoScheduleConfigs,
     system::{Commands, Query, Res},
     template::FromTemplate,
 };
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
+    extract_resource::{ExtractResource, ExtractResourcePlugin},
     renderer::RenderDevice,
     settings::WgpuFeatures,
     view::{prepare_view_targets, Msaa},
@@ -171,10 +173,15 @@ impl Plugin for MeshletPlugin {
 
         app.init_asset::<MeshletMesh>()
             .register_asset_loader(MeshletMeshLoader)
+<<<<<<< HEAD
             .init_resource::<MeshletDebug>()
             .add_plugins(
                 bevy_render::extract_resource::ExtractResourcePlugin::<MeshletDebug>::default(),
             );
+=======
+            .init_resource::<MeshletLodError>()
+            .add_plugins(ExtractResourcePlugin::<MeshletLodError>::default());
+>>>>>>> meshlet-lod-error
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -272,6 +279,20 @@ pub struct MeshletMesh3d(pub Handle<MeshletMesh>);
 #[derive(Component, Clone, Copy, Debug, Default, Reflect)]
 #[reflect(Component, Default, Clone)]
 pub struct MeshletTwoSided;
+
+/// The error a meshlet mesh's level of detail may show on the screen,
+/// pixels: a coarser level is drawn wherever its error projects to less than
+/// this. 1 by default; more is cheaper and softer.
+#[derive(Resource, Clone, Copy, Debug, Reflect, ExtractResource)]
+#[reflect(Resource, Clone)]
+#[extract_app(RenderApp)]
+pub struct MeshletLodError(pub f32);
+
+impl Default for MeshletLodError {
+    fn default() -> Self {
+        Self(1.0)
+    }
+}
 
 impl From<MeshletMesh3d> for AssetId<MeshletMesh> {
     fn from(mesh: MeshletMesh3d) -> Self {
