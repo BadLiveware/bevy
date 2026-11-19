@@ -65,6 +65,21 @@ impl MeshletMesh {
         mesh: &Mesh,
         vertex_position_quantization_factor: u8,
     ) -> Result<Self, MeshToMeshletMeshConversionError> {
+        Self::from_mesh_with_locks(mesh, vertex_position_quantization_factor, None)
+    }
+
+    /// As [`MeshletMesh::from_mesh`], with vertices the simplifier may not move
+    /// (`locked`, one for each vertex of the mesh, true where locked): they
+    /// stay in every coarser level of the hierarchy, and so do the shapes
+    /// they span. For pieces that must not vanish with distance, such as the
+    /// separate leaves of a crown, which the simplifier otherwise collapses to
+    /// nothing once each is under the error allowed: a few vertices locked
+    /// in each keep its outline coarsely at every level.
+    pub fn from_mesh_with_locks(
+        mesh: &Mesh,
+        vertex_position_quantization_factor: u8,
+        locked: Option<&[bool]>,
+    ) -> Result<Self, MeshToMeshletMeshConversionError> {
         let s = debug_span!("build meshlet mesh");
         let _e = s.enter();
 
@@ -127,6 +142,11 @@ impl MeshletMesh {
                 &meshlets,
                 &position_only_vertex_remap,
             );
+            if let Some(locked) = locked {
+                for (lock, locked) in vertex_locks.iter_mut().zip(locked) {
+                    *lock |= *locked;
+                }
+            }
 
             let simplified = groups.par_chunk_map(AsyncComputeTaskPool::get(), 1, |_, groups| {
                 let mut group = groups[0].clone();
