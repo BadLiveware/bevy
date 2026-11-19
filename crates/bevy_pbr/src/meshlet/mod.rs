@@ -173,15 +173,12 @@ impl Plugin for MeshletPlugin {
 
         app.init_asset::<MeshletMesh>()
             .register_asset_loader(MeshletMeshLoader)
-<<<<<<< HEAD
             .init_resource::<MeshletDebug>()
             .add_plugins(
                 bevy_render::extract_resource::ExtractResourcePlugin::<MeshletDebug>::default(),
-            );
-=======
+            )
             .init_resource::<MeshletLodError>()
             .add_plugins(ExtractResourcePlugin::<MeshletLodError>::default());
->>>>>>> meshlet-lod-error
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
