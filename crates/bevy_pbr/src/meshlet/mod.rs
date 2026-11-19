@@ -263,6 +263,16 @@ fn check_meshlet_features(render_device: Res<RenderDevice>) {
 #[component(on_add = visibility::add_visibility_class::<MeshletMesh3d>)]
 pub struct MeshletMesh3d(pub Handle<MeshletMesh>);
 
+/// A [`MeshletMesh3d`] seen from both sides: a sheet with no back to it (a
+/// leaf, a cloth, a sail). The hardware rasterizer draws both sides of every
+/// triangle already; with this the software rasterizer, which draws the small
+/// triangles, no longer drops those turned away from a camera. Its material is
+/// shaded with the triangle's own normal, which faces away on the back side:
+/// a material for such a mesh turns it to face the view.
+#[derive(Component, Clone, Copy, Debug, Default, Reflect)]
+#[reflect(Component, Default, Clone)]
+pub struct MeshletTwoSided;
+
 impl From<MeshletMesh3d> for AssetId<MeshletMesh> {
     fn from(mesh: MeshletMesh3d) -> Self {
         mesh.id()
