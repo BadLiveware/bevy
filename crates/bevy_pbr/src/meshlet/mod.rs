@@ -58,13 +58,15 @@ use bevy_ecs::{
     component::Component,
     entity::Entity,
     query::Has,
-    reflect::ReflectComponent,
+    reflect::{ReflectComponent, ReflectResource},
+    resource::Resource,
     schedule::IntoScheduleConfigs,
     system::{Commands, Query, Res},
     template::FromTemplate,
 };
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
+    extract_resource::{ExtractResource, ExtractResourcePlugin},
     renderer::RenderDevice,
     settings::WgpuFeatures,
     view::{prepare_view_targets, Msaa},
@@ -152,7 +154,9 @@ impl Plugin for MeshletPlugin {
         embedded_asset!(app, "fill_counts.wesl");
 
         app.init_asset::<MeshletMesh>()
-            .register_asset_loader(MeshletMeshLoader);
+            .register_asset_loader(MeshletMeshLoader)
+            .init_resource::<MeshletLodError>()
+            .add_plugins(ExtractResourcePlugin::<MeshletLodError>::default());
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -233,6 +237,20 @@ fn check_meshlet_features(render_device: Res<RenderDevice>) {
 #[require(Transform, PreviousGlobalTransform, Visibility, VisibilityClass)]
 #[component(on_add = visibility::add_visibility_class::<MeshletMesh3d>)]
 pub struct MeshletMesh3d(pub Handle<MeshletMesh>);
+
+/// The error a meshlet mesh's level of detail may show on the screen,
+/// pixels: a coarser level is drawn wherever its error projects to less than
+/// this. 1 by default; more is cheaper and softer.
+#[derive(Resource, Clone, Copy, Debug, Reflect, ExtractResource)]
+#[reflect(Resource, Clone)]
+#[extract_app(RenderApp)]
+pub struct MeshletLodError(pub f32);
+
+impl Default for MeshletLodError {
+    fn default() -> Self {
+        Self(1.0)
+    }
+}
 
 impl From<MeshletMesh3d> for AssetId<MeshletMesh> {
     fn from(mesh: MeshletMesh3d) -> Self {
