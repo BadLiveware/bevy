@@ -13,14 +13,16 @@ use bevy_ecs::{
     system::{Commands, Query, Res, ResMut},
 };
 use bevy_image::ToExtents;
-use bevy_math::{UVec2, Vec4Swizzles};
+use bevy_math::{Affine3A, Mat4, UVec2, Vec4Swizzles};
 use bevy_render::{
     render_resource::*,
     renderer::{RenderDevice, RenderQueue},
     texture::{CachedTexture, TextureCache},
     view::{ExtractedView, ViewUniform, ViewUniforms},
 };
+use alloc::sync::Arc;
 use binding_types::*;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::iter;
 
 /// Manages per-view and per-cluster GPU resources for [`MeshletPlugin`](`super::MeshletPlugin`).
@@ -30,6 +32,9 @@ pub struct ResourceManager {
     visibility_buffer_raster_clusters: Buffer,
     /// Intermediate buffer of previous counts of clusters in rasterizer buckets
     pub visibility_buffer_raster_cluster_prev_counts: Buffer,
+    /// Whether the point and spot lights' shadow views were rasterized this frame: they
+    /// are no view's own, and are rasterized once, with the first view that has meshlets.
+    pub local_light_views_rasterized: core::sync::atomic::AtomicBool,
     /// Intermediate buffer of count of clusters to software rasterize
     software_raster_cluster_count: Buffer,
     /// BVH traversal queues
@@ -48,6 +53,11 @@ pub struct ResourceManager {
 
     // TODO
     previous_depth_pyramids: EntityHashMap<TextureView>,
+    /// The visibility buffers of shadow views, kept from frame to frame.
+    still_shadow_views: EntityHashMap<StillShadowView>,
+    /// A depth pyramid of nothing: one texel at the far plane, which
+    /// occludes nothing.
+    empty_depth_pyramid: TextureView,
 
     // Bind group layouts
     pub clear_visibility_buffer_bind_group_layout: BindGroupLayoutDescriptor,
@@ -84,6 +94,7 @@ impl ResourceManager {
                 usage: BufferUsages::STORAGE,
                 mapped_at_creation: false,
             }),
+            local_light_views_rasterized: core::sync::atomic::AtomicBool::new(false),
             visibility_buffer_raster_cluster_prev_counts: render_device.create_buffer(
                 &BufferDescriptor {
                     label: Some("meshlet_visibility_buffer_raster_cluster_prev_counts"),
@@ -132,6 +143,24 @@ impl ResourceManager {
             ),
 
             previous_depth_pyramids: EntityHashMap::default(),
+            still_shadow_views: EntityHashMap::default(),
+            // (A new texture is all zeros, which is the far plane.)
+            empty_depth_pyramid: render_device
+                .create_texture(&TextureDescriptor {
+                    label: Some("meshlet_empty_depth_pyramid"),
+                    size: Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::R32Float,
+                    usage: TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&TextureViewDescriptor::default()),
 
             // TODO: Buffer min sizes
             clear_visibility_buffer_bind_group_layout: BindGroupLayoutDescriptor::new(
@@ -402,6 +431,7 @@ impl ResourceManager {
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
+                        storage_buffer_read_only_sized(false, None),
                     ),
                 ),
             ),
@@ -482,6 +512,32 @@ pub struct MeshletViewResources {
     pub material_depth: Option<CachedTexture>,
     pub view_size: UVec2,
     not_shadow_view: bool,
+    /// The view is a shadow view whose visibility buffer is kept from an
+    /// earlier frame: nothing is rasterized into it this frame.
+    pub visibility_buffer_kept: bool,
+    /// For a shadow view: to be set when the view is rasterized.
+    pub rasterized: Option<Arc<AtomicBool>>,
+}
+
+/// A shadow view's visibility buffer and what it was made of. Meshlet
+/// meshes do not deform, so while the view and the scene's instances are
+/// as they were, the buffer is as it would be made again: the culling, the
+/// raster and the depth pyramid are left out and its depth is resolved
+/// into the shadow map as it stands.
+struct StillShadowView {
+    visibility_buffer: CachedTexture,
+    size: UVec2,
+    clip_from_view: Mat4,
+    world_from_view: Affine3A,
+    scene_hash: u64,
+    /// Set by the raster node in a frame in which it rasterizes this view,
+    /// read and cleared when the view is next prepared.
+    rasterized: Arc<AtomicBool>,
+    /// The buffer holds the scene as it is, seen as the view is: it was
+    /// rasterized since either last changed.
+    valid: bool,
+    /// Whether the buffer was kept in the frame before this one.
+    kept: bool,
 }
 
 #[derive(Component)]
@@ -517,8 +573,13 @@ pub fn prepare_meshlet_per_frame_resources(
     mut texture_cache: ResMut<TextureCache>,
     render_queue: Res<RenderQueue>,
     render_device: Res<RenderDevice>,
+    debug: Option<Res<super::MeshletDebug>>,
     mut commands: Commands,
 ) {
+    resource_manager
+        .local_light_views_rasterized
+        .store(false, core::sync::atomic::Ordering::Relaxed);
+
     if instance_manager.scene_instance_count == 0 {
         return;
     }
@@ -565,6 +626,7 @@ pub fn prepare_meshlet_per_frame_resources(
                 buffer.set_label(Some("meshlet_view_instance_visibility"));
                 buffer
             });
+        let mut hidden = 0;
         for (instance_index, (_, layers, not_shadow_caster)) in
             instance_manager.instances.iter().enumerate()
         {
@@ -582,7 +644,17 @@ pub fn prepare_meshlet_per_frame_resources(
                     vec.extend(iter::repeat_n(0, index - vec.len() + 1));
                 }
                 vec[index] |= 1 << bit;
+                hidden += 1;
             }
+        }
+        // A view that sees no meshlet instance (a camera on another render
+        // layer, the shadow view of a light nothing casts into) has no
+        // visibility buffer to make: the passes go by these components.
+        if hidden == instance_manager.instances.len() {
+            commands
+                .entity(view_entity)
+                .remove::<(MeshletViewResources, MeshletViewBindGroups)>();
+            continue;
         }
         instance_visibility.write_buffer(&render_device, &render_queue);
         let instance_visibility = instance_visibility.buffer().unwrap().clone();
@@ -602,23 +674,84 @@ pub fn prepare_meshlet_per_frame_resources(
             },
         );
 
-        let visibility_buffer = texture_cache.get(
-            &render_device,
-            TextureDescriptor {
-                label: Some("meshlet_visibility_buffer"),
-                size: view.viewport.zw().to_extents(),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: if not_shadow_view {
-                    TextureFormat::R64Uint
-                } else {
-                    TextureFormat::R32Uint
-                },
-                usage: TextureUsages::STORAGE_ATOMIC | TextureUsages::STORAGE_BINDING,
-                view_formats: &[],
+        let visibility_buffer_descriptor = TextureDescriptor {
+            label: Some("meshlet_visibility_buffer"),
+            size: view.viewport.zw().to_extents(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: if not_shadow_view {
+                TextureFormat::R64Uint
+            } else {
+                TextureFormat::R32Uint
             },
-        );
+            usage: TextureUsages::STORAGE_ATOMIC | TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        };
+        // A shadow view's buffer is its own from frame to frame (the texture
+        // cache hands a texture to whoever asks next), and kept while the
+        // view and the scene are as they were when it was made. In the
+        // frame after it was kept, the depth pyramid of "the frame before"
+        // is of nothing, and no occlusion is taken from it.
+        let (visibility_buffer, visibility_buffer_kept, was_kept) = if not_shadow_view {
+            (
+                texture_cache.get(&render_device, visibility_buffer_descriptor),
+                false,
+                false,
+            )
+        } else {
+            let (clip_from_view, world_from_view, size) = (
+                view.clip_from_view,
+                view.world_from_view.affine(),
+                view.viewport.zw(),
+            );
+            let scene_hash = instance_manager.scene_hash;
+            match resource_manager.still_shadow_views.get_mut(&view_entity) {
+                Some(still) if still.size == size => {
+                    // Kept when the view and the scene are as they were, and
+                    // the buffer was rasterized since they came to be so.
+                    // That the view was prepared is not that it was drawn:
+                    // the node draws nothing until its pipelines are
+                    // compiled, and skips a cascade that is not redrawn this
+                    // frame.
+                    let same = still.clip_from_view == clip_from_view
+                        && still.world_from_view == world_from_view
+                        && still.scene_hash == scene_hash;
+                    let rasterized = still.rasterized.swap(false, Ordering::Relaxed);
+                    still.valid = same && (still.valid || rasterized);
+                    let kept = still.valid
+                        && !debug
+                            .as_ref()
+                            .is_some_and(|debug| debug.rasterize_still_shadow_views);
+                    let was_kept = core::mem::replace(&mut still.kept, kept);
+                    still.clip_from_view = clip_from_view;
+                    still.world_from_view = world_from_view;
+                    still.scene_hash = scene_hash;
+                    (still.visibility_buffer.clone(), kept, was_kept)
+                }
+                _ => {
+                    let texture = render_device.create_texture(&visibility_buffer_descriptor);
+                    let visibility_buffer = CachedTexture {
+                        default_view: texture.create_view(&TextureViewDescriptor::default()),
+                        texture,
+                    };
+                    resource_manager.still_shadow_views.insert(
+                        view_entity,
+                        StillShadowView {
+                            visibility_buffer: visibility_buffer.clone(),
+                            size,
+                            clip_from_view,
+                            world_from_view,
+                            scene_hash,
+                            rasterized: Arc::new(AtomicBool::new(false)),
+                            valid: false,
+                            kept: false,
+                        },
+                    );
+                    (visibility_buffer, false, false)
+                }
+            }
+        };
 
         let second_pass_count = render_device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("meshlet_second_pass_count"),
@@ -737,7 +870,8 @@ pub fn prepare_meshlet_per_frame_resources(
 
         let previous_depth_pyramid =
             match resource_manager.previous_depth_pyramids.get(&view_entity) {
-                Some(texture_view) => texture_view.clone(),
+                Some(texture_view) if !was_kept => texture_view.clone(),
+                Some(_) => resource_manager.empty_depth_pyramid.clone(),
                 None => depth_pyramid.all_mips.clone(),
             };
         resource_manager
@@ -788,6 +922,12 @@ pub fn prepare_meshlet_per_frame_resources(
                 .then(|| texture_cache.get(&render_device, material_depth)),
             view_size: view.viewport.zw(),
             not_shadow_view,
+            visibility_buffer_kept,
+            rasterized: resource_manager
+                .still_shadow_views
+                .get(&view_entity)
+                .filter(|_| !not_shadow_view)
+                .map(|still| still.rasterized.clone()),
         });
     }
 }
@@ -1147,6 +1287,7 @@ pub fn prepare_meshlet_view_bind_groups(
                     meshlet_mesh_manager.vertex_normals.binding(),
                     meshlet_mesh_manager.vertex_uvs.binding(),
                     instance_manager.instance_uniforms.binding().unwrap(),
+                    meshlet_mesh_manager.vertex_colors.binding(),
                 )),
             )
         });

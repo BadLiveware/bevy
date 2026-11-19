@@ -3,13 +3,9 @@ use super::{
     resource_manager::ResourceManager,
 };
 use crate::*;
-use bevy_camera::{Camera3d, Projection};
-use bevy_core_pipeline::{
-    prepass::{DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass},
-    tonemapping::{DebandDither, Tonemapping},
-};
+use bevy_camera::Camera3d;
+use bevy_core_pipeline::prepass::{DeferredPrepass, MotionVectorPrepass, NormalPrepass};
 use bevy_derive::{Deref, DerefMut};
-use bevy_light::{EnvironmentMapLight, IrradianceVolume, ShadowFilteringMethod};
 use bevy_material::{
     key::{ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
     OpaqueRendererMethod,
@@ -19,18 +15,42 @@ use bevy_mesh::{
     Mesh, MeshAttributeCompressionFlags, MeshVertexBufferLayout, MeshVertexBufferLayoutRef,
     MeshVertexBufferLayouts,
 };
-use bevy_platform::collections::{HashMap, HashSet};
-use bevy_render::{camera::ExtractedCamera, erased_render_asset::ErasedRenderAssets};
+use bevy_platform::collections::HashMap;
+use bevy_render::erased_render_asset::ErasedRenderAssets;
 use bevy_render::{
-    camera::TemporalJitter, material_bind_groups::MaterialBindGroupAllocators, render_resource::*,
+    material_bind_groups::{MaterialBindGroupAllocators, MaterialBindGroupIndex},
+    render_resource::*,
     view::ExtractedView,
 };
 use bevy_utils::default;
 use core::any::TypeId;
 
+/// Where a material's bind group is found when a meshlet material pass draws: its type's
+/// allocator and its slab there.
+///
+/// The bind group itself is taken when the pass is drawn and not when the passes are prepared, in
+/// [`RenderSystems::QueueMeshes`](`bevy_render::RenderSystems::QueueMeshes`): a material prepared
+/// anew in a frame has its bind group made later in that frame, in
+/// [`RenderSystems::PrepareBindGroups`](`bevy_render::RenderSystems::PrepareBindGroups`), and was
+/// left out of the frame's meshlet passes, drawing nothing where its meshes stand.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshletMaterialBindGroup {
+    type_id: TypeId,
+    group: MaterialBindGroupIndex,
+}
+
+impl MeshletMaterialBindGroup {
+    /// The material's bind group, if it is ready.
+    pub fn get<'a>(&self, allocators: &'a MaterialBindGroupAllocators) -> Option<&'a BindGroup> {
+        allocators.get(&self.type_id)?.get(self.group)?.bind_group()
+    }
+}
+
 /// A list of `(Material ID, Pipeline, BindGroup)` for a view for use in [`meshlet_main_opaque_pass`](`super::meshlet_main_opaque_pass`).
 #[derive(Component, Deref, DerefMut, Default)]
-pub struct MeshletViewMaterialsMainOpaquePass(pub Vec<(u32, CachedRenderPipelineId, BindGroup)>);
+pub struct MeshletViewMaterialsMainOpaquePass(
+    pub Vec<(u32, CachedRenderPipelineId, MeshletMaterialBindGroup)>,
+);
 
 /// Prepare [`Material`] pipelines for [`MeshletMesh`](`super::MeshletMesh`) entities for use in [`meshlet_main_opaque_pass`](`super::meshlet_main_opaque_pass`),
 /// and register the material with [`InstanceManager`].
@@ -46,123 +66,24 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
     render_material_instances: Res<RenderMaterialInstances>,
     material_bind_group_allocators: Res<MaterialBindGroupAllocators>,
     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
-    mut views: Query<
-        (
-            &mut MeshletViewMaterialsMainOpaquePass,
-            &ExtractedCamera,
-            &ExtractedView,
-            Option<&Tonemapping>,
-            Option<&DebandDither>,
-            Option<&ShadowFilteringMethod>,
-            (Has<ScreenSpaceAmbientOcclusion>, Has<DistanceFog>),
-            (
-                Has<NormalPrepass>,
-                Has<DepthPrepass>,
-                Has<MotionVectorPrepass>,
-                Has<DeferredPrepass>,
-            ),
-            Has<TemporalJitter>,
-            Option<&Projection>,
-            Has<RenderViewLightProbes<EnvironmentMapLight>>,
-            Has<RenderViewLightProbes<IrradianceVolume>>,
-        ),
-        With<Camera3d>,
-    >,
+    view_key_cache: Res<ViewKeyCache>,
+    mut views: Query<(&mut MeshletViewMaterialsMainOpaquePass, &ExtractedView), With<Camera3d>>,
 ) {
     let fake_vertex_buffer_layout = &fake_vertex_buffer_layout(&mut mesh_vertex_buffer_layouts);
 
-    for (
-        mut materials,
-        camera,
-        view,
-        tonemapping,
-        dither,
-        shadow_filter_method,
-        (ssao, distance_fog),
-        (normal_prepass, depth_prepass, motion_vector_prepass, deferred_prepass),
-        temporal_jitter,
-        projection,
-        has_environment_maps,
-        has_irradiance_volumes,
-    ) in &mut views
-    {
-        let mut view_key = MeshPipelineKey::from_msaa_samples(1)
-            | MeshPipelineKey::from_target_format(view.target_format);
-
-        if normal_prepass {
-            view_key |= MeshPipelineKey::NORMAL_PREPASS;
-        }
-        if depth_prepass {
-            view_key |= MeshPipelineKey::DEPTH_PREPASS;
-        }
-        if motion_vector_prepass {
-            view_key |= MeshPipelineKey::MOTION_VECTOR_PREPASS;
-        }
-        if deferred_prepass {
-            view_key |= MeshPipelineKey::DEFERRED_PREPASS;
-        }
-
-        if temporal_jitter {
-            view_key |= MeshPipelineKey::TEMPORAL_JITTER;
-        }
-
-        if has_environment_maps {
-            view_key |= MeshPipelineKey::ENVIRONMENT_MAP;
-        }
-
-        if has_irradiance_volumes {
-            view_key |= MeshPipelineKey::IRRADIANCE_VOLUME;
-        }
-
-        if let Some(projection) = projection {
-            view_key |= match projection {
-                Projection::Perspective(_) => MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE,
-                Projection::Orthographic(_) => MeshPipelineKey::VIEW_PROJECTION_ORTHOGRAPHIC,
-                Projection::Custom(_) => MeshPipelineKey::VIEW_PROJECTION_NONSTANDARD,
-            };
-        }
-
-        match shadow_filter_method.unwrap_or(&ShadowFilteringMethod::default()) {
-            ShadowFilteringMethod::Hardware2x2 => {
-                view_key |= MeshPipelineKey::SHADOW_FILTER_METHOD_HARDWARE_2X2;
-            }
-            ShadowFilteringMethod::Gaussian => {
-                view_key |= MeshPipelineKey::SHADOW_FILTER_METHOD_GAUSSIAN;
-            }
-            ShadowFilteringMethod::Temporal => {
-                view_key |= MeshPipelineKey::SHADOW_FILTER_METHOD_TEMPORAL;
-            }
-        }
-
-        if !camera.hdr
-            && let Some(tonemapping) = tonemapping
-            && tonemapping.is_enabled()
-        {
-            view_key |= MeshPipelineKey::TONEMAP_IN_SHADER;
-            view_key |= tonemapping_pipeline_key(*tonemapping);
-            if let Some(DebandDither::Enabled) = dither {
-                view_key |= MeshPipelineKey::DEBAND_DITHER;
-            }
-        }
-
-        if ssao {
-            view_key |= MeshPipelineKey::SCREEN_SPACE_AMBIENT_OCCLUSION;
-        }
-        if distance_fog {
-            view_key |= MeshPipelineKey::DISTANCE_FOG;
-        }
+    for (mut materials, view) in &mut views {
+        // The key the view's other meshes are specialized with: the view's
+        // bind group is laid out by it, so the meshlet pipelines must be too.
+        let Some(mut view_key) = view_key_cache.get(&view.retained_view_entity).copied() else {
+            continue;
+        };
 
         view_key |= MeshPipelineKey::from_primitive_topology_and_strip_index(
             PrimitiveTopology::TriangleList,
             None,
         );
 
-        for material_id in render_material_instances
-            .instances
-            .values()
-            .map(|instance| instance.asset_id)
-            .collect::<HashSet<_>>()
-        {
+        for material_id in instance_manager.materials_in_use(&render_material_instances) {
             let Some(material) = render_materials.get(material_id) else {
                 continue;
             };
@@ -175,10 +96,9 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             }
 
             let type_id = material_id.type_id();
-            let Some(material_bind_group_allocator) = material_bind_group_allocators.get(&type_id)
-            else {
+            if !material_bind_group_allocators.contains_key(&type_id) {
                 continue;
-            };
+            }
 
             let pipeline_id = if let Some(&id) = cache.get(&(view_key, type_id)) {
                 id
@@ -254,28 +174,26 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             };
 
             let material_id = instance_manager.get_material_id(material_id);
-            let Some(material_bind_group) =
-                material_bind_group_allocator.get(material.binding.group)
-            else {
-                continue;
-            };
-            let Some(bind_group) = material_bind_group.bind_group() else {
-                continue;
+            let bind_group = MeshletMaterialBindGroup {
+                type_id,
+                group: material.binding.group,
             };
 
-            materials.push((material_id, pipeline_id, (*bind_group).clone()));
+            materials.push((material_id, pipeline_id, bind_group));
         }
     }
 }
 
 /// A list of `(Material ID, Pipeline, BindGroup)` for a view for use in [`meshlet_prepass`](`super::meshlet_prepass`).
 #[derive(Component, Deref, DerefMut, Default)]
-pub struct MeshletViewMaterialsPrepass(pub Vec<(u32, CachedRenderPipelineId, BindGroup)>);
+pub struct MeshletViewMaterialsPrepass(
+    pub Vec<(u32, CachedRenderPipelineId, MeshletMaterialBindGroup)>,
+);
 
 /// A list of `(Material ID, Pipeline, BindGroup)` for a view for use in [`meshlet_deferred_gbuffer_prepass`](`super::meshlet_deferred_gbuffer_prepass`).
 #[derive(Component, Deref, DerefMut, Default)]
 pub struct MeshletViewMaterialsDeferredGBufferPrepass(
-    pub Vec<(u32, CachedRenderPipelineId, BindGroup)>,
+    pub Vec<(u32, CachedRenderPipelineId, MeshletMaterialBindGroup)>,
 );
 
 /// Prepare [`Material`] pipelines for [`MeshletMesh`](`super::MeshletMesh`) entities for use in [`meshlet_prepass`](`super::meshlet_prepass`),
@@ -325,20 +243,14 @@ pub fn prepare_material_meshlet_meshes_prepass(
             None,
         );
 
-        for material_id in render_material_instances
-            .instances
-            .values()
-            .map(|instance| instance.asset_id)
-            .collect::<HashSet<_>>()
-        {
+        for material_id in instance_manager.materials_in_use(&render_material_instances) {
             let Some(material) = render_materials.get(material_id) else {
                 continue;
             };
             let type_id = material_id.type_id();
-            let Some(material_bind_group_allocator) = material_bind_group_allocators.get(&type_id)
-            else {
+            if !material_bind_group_allocators.contains_key(&type_id) {
                 continue;
-            };
+            }
 
             if material.properties.alpha_mode != AlphaMode::Opaque
                 || material.properties.reads_view_transmission_texture
@@ -446,16 +358,12 @@ pub fn prepare_material_meshlet_meshes_prepass(
             };
 
             let material_id = instance_manager.get_material_id(material_id);
-            let Some(material_bind_group) =
-                material_bind_group_allocator.get(material.binding.group)
-            else {
-                continue;
-            };
-            let Some(bind_group) = material_bind_group.bind_group() else {
-                continue;
+            let bind_group = MeshletMaterialBindGroup {
+                type_id,
+                group: material.binding.group,
             };
 
-            let item = (material_id, pipeline_id, (*bind_group).clone());
+            let item = (material_id, pipeline_id, bind_group);
             if view_key.contains(MeshPipelineKey::DEFERRED_PREPASS) {
                 deferred_materials.push(item);
             } else {
@@ -473,9 +381,12 @@ fn fake_vertex_buffer_layout(layouts: &mut MeshVertexBufferLayouts) -> MeshVerte
             Mesh::ATTRIBUTE_NORMAL.id,
             Mesh::ATTRIBUTE_UV_0.id,
             Mesh::ATTRIBUTE_TANGENT.id,
+            // (Every meshlet mesh has a vertex color, white where its source had none: the
+            // material shaders are specialized to read it.)
+            Mesh::ATTRIBUTE_COLOR.id,
         ],
         VertexBufferLayout {
-            array_stride: 48,
+            array_stride: 64,
             step_mode: VertexStepMode::Vertex,
             attributes: vec![
                 VertexAttribute {
@@ -497,6 +408,11 @@ fn fake_vertex_buffer_layout(layouts: &mut MeshVertexBufferLayouts) -> MeshVerte
                     format: Mesh::ATTRIBUTE_TANGENT.format,
                     offset: 32,
                     shader_location: 3,
+                },
+                VertexAttribute {
+                    format: Mesh::ATTRIBUTE_COLOR.format,
+                    offset: 48,
+                    shader_location: 4,
                 },
             ],
         },

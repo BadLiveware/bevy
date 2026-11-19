@@ -45,7 +45,7 @@ impl MeshletMesh {
     /// The input mesh must:
     /// 1. Use [`PrimitiveTopology::TriangleList`]
     /// 2. Use indices
-    /// 3. Have the exact following set of vertex attributes: `{POSITION, NORMAL, UV_0}` (tangents can be used in material shaders, but are calculated at runtime and are not stored in the mesh)
+    /// 3. Have the exact following set of vertex attributes: `{POSITION, NORMAL, UV_0}`, and optionally `COLOR` (tangents can be used in material shaders, but are calculated at runtime and are not stored in the mesh)
     ///
     /// # Vertex precision
     ///
@@ -76,6 +76,15 @@ impl MeshletMesh {
         let vertex_stride = mesh.get_vertex_size() as usize;
         let vertices = VertexDataAdapter::new(&vertex_buffer, vertex_stride, 0).unwrap();
         let vertex_normals = bytemuck::cast_slice(&vertex_buffer[12..16]);
+        // What the simplifier weighs beside position, read from each vertex's normal on: the
+        // normal, then the UV (not weighed), then the color where the mesh has one, weighed
+        // lightly, so that a simplified level does not smear a dark vertex over a bright face.
+        let has_colors = mesh.attribute(Mesh::ATTRIBUTE_COLOR).is_some();
+        let attribute_weights: &[f32] = if has_colors {
+            &[0.5, 0.5, 0.5, 0.0, 0.0, 0.25, 0.25, 0.25, 0.0]
+        } else {
+            &[0.5; 3]
+        };
 
         // Generate a position-only vertex buffer for determining triangle/meshlet connectivity
         let position_only_vertex_remap = generate_position_remap(&vertices);
@@ -136,6 +145,7 @@ impl MeshletMesh {
                     &meshlets,
                     &vertices,
                     vertex_normals,
+                    attribute_weights,
                     vertex_stride,
                     &vertex_locks,
                 ) else {
@@ -150,15 +160,26 @@ impl MeshletMesh {
                 }
                 group.parent_error = group_error;
 
-                // Build new meshlets using the simplified group
-                let new_meshlets = compute_meshlets(
+                // Build new meshlets using the simplified group, a level above the coarsest of
+                // the meshlets they were made from
+                let (new_meshlets, mut new_cull_data) = compute_meshlets(
                     &simplified_group_indices,
                     &vertices,
                     &position_only_vertex_remap,
                     Some((group.lod_bounds, group.parent_error)),
                 );
+                let lod_level = group
+                    .meshlets
+                    .iter()
+                    .map(|&id| cull_data[id as usize].lod_level)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                for cull_data in &mut new_cull_data {
+                    cull_data.lod_level = lod_level;
+                }
 
-                Ok((group, new_meshlets))
+                Ok((group, (new_meshlets, new_cull_data)))
             });
 
             let first_group = all_groups.len() as u32;
@@ -207,6 +228,7 @@ impl MeshletMesh {
         let mut vertex_positions = BitVec::<u32, Lsb0>::new();
         let mut vertex_normals = Vec::new();
         let mut vertex_uvs = Vec::new();
+        let mut vertex_colors = Vec::new();
         let mut bevy_meshlets = Vec::with_capacity(meshlets.len());
         for (i, meshlet) in meshlets.meshlets.iter().enumerate() {
             build_and_compress_per_meshlet_vertex_data(
@@ -217,8 +239,11 @@ impl MeshletMesh {
                 &mut vertex_positions,
                 &mut vertex_normals,
                 &mut vertex_uvs,
+                &mut vertex_colors,
+                has_colors,
                 &mut bevy_meshlets,
                 vertex_position_quantization_factor,
+                cull_data[i].lod_level,
             );
         }
         vertex_positions.set_uninitialized(false);
@@ -227,6 +252,7 @@ impl MeshletMesh {
             vertex_positions: vertex_positions.into_vec().into(),
             vertex_normals: vertex_normals.into(),
             vertex_uvs: vertex_uvs.into(),
+            vertex_colors: vertex_colors.into(),
             indices: meshlets.triangles.into(),
             bvh: bvh.into(),
             meshlets: bevy_meshlets.into(),
@@ -253,13 +279,18 @@ fn validate_input_mesh(mesh: &Mesh) -> Result<Cow<'_, [u32]>, MeshToMeshletMeshC
         Mesh::ATTRIBUTE_NORMAL,
         Mesh::ATTRIBUTE_UV_0,
     ];
-    if mesh
-        .attributes()
-        .map(|(attribute, _)| (attribute.id, attribute.format))
-        .ne(required_attributes
+    // (The color is optional, and comes after the others in a mesh's vertices.)
+    let provided = || {
+        mesh.attributes()
+            .map(|(attribute, _)| (attribute.id, attribute.format))
+    };
+    let required = || {
+        required_attributes
             .iter()
-            .map(|attribute| (attribute.id, attribute.format)))
-    {
+            .map(|attribute| (attribute.id, attribute.format))
+    };
+    let color = [(Mesh::ATTRIBUTE_COLOR.id, Mesh::ATTRIBUTE_COLOR.format)];
+    if provided().ne(required()) && provided().ne(required().chain(color)) {
         return Err(
             MeshToMeshletMeshConversionError::WrongMeshVertexAttributes {
                 required: required_attributes,
@@ -386,6 +417,7 @@ fn compute_meshlets(
                 ),
                 lod_group_sphere,
                 error,
+                lod_level: 0,
             });
         }
         merge_meshlets(&mut meshlets, meshlet);
@@ -528,6 +560,7 @@ fn simplify_meshlet_group(
     meshlets: &Meshlets,
     vertices: &VertexDataAdapter<'_>,
     vertex_normals: &[f32],
+    attribute_weights: &[f32],
     vertex_stride: usize,
     vertex_locks: &[bool],
 ) -> Option<(Vec<u32>, f32)> {
@@ -550,7 +583,7 @@ fn simplify_meshlet_group(
         &group_indices,
         vertices,
         vertex_normals,
-        &[0.5; 3],
+        attribute_weights,
         vertex_stride,
         vertex_locks,
         group_indices.len() / 2,
@@ -591,8 +624,11 @@ fn build_and_compress_per_meshlet_vertex_data(
     vertex_positions: &mut BitVec<u32, Lsb0>,
     vertex_normals: &mut Vec<u32>,
     vertex_uvs: &mut Vec<Vec2>,
+    vertex_colors: &mut Vec<u32>,
+    has_colors: bool,
     meshlets: &mut Vec<Meshlet>,
     vertex_position_quantization_factor: u8,
+    lod_level: u16,
 ) {
     let start_vertex_position_bit = vertex_positions.len() as u32;
     let start_vertex_attribute_id = vertex_normals.len() as u32;
@@ -615,6 +651,18 @@ fn build_and_compress_per_meshlet_vertex_data(
 
         // Copy uncompressed UV
         vertex_uvs.push(uv);
+
+        // Pack the color as 4x8unorm (white where the mesh has none). Red, green and blue are
+        // stored as their square roots: a vertex color is linear, and a dark one (baked
+        // occlusion deep in a vault) is under one part in 255, which would be stored as black.
+        vertex_colors.push(if has_colors {
+            let color: &[f32] = bytemuck::cast_slice(&vertex_data[32..48]);
+            let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            let root = |c: f32| byte(c.clamp(0.0, 1.0).sqrt());
+            root(color[0]) | root(color[1]) << 8 | root(color[2]) << 16 | byte(color[3]) << 24
+        } else {
+            u32::MAX
+        });
 
         // Compress normal
         vertex_normals.push(pack2x16snorm(octahedral_encode(normal)));
@@ -657,7 +705,7 @@ fn build_and_compress_per_meshlet_vertex_data(
         start_index_id: meshlet.triangle_offset,
         vertex_count_minus_one: (meshlet.vertex_count - 1) as u8,
         triangle_count: meshlet.triangle_count as u8,
-        padding: 0,
+        lod_level,
         bits_per_vertex_position_channel_x,
         bits_per_vertex_position_channel_y,
         bits_per_vertex_position_channel_z,
@@ -691,6 +739,8 @@ struct TempMeshletCullData {
     aabb: Aabb3d,
     lod_group_sphere: BoundingSphere,
     error: f32,
+    /// How many times the triangles of this meshlet were simplified (0: the source mesh's).
+    lod_level: u16,
 }
 
 #[derive(Clone)]
@@ -993,6 +1043,13 @@ impl BvhBuilder {
     }
 }
 
+/// How far a child's bounding sphere may stick out of its parent's and still count as inside it:
+/// a ten-thousandth of a metre, or a few units in the last place of the numbers compared, whichever is
+/// more (spheres merged at a kilometre from the origin are rounded by more than the first).
+fn sphere_tolerance(center: Vec3A, radius: f32) -> f32 {
+    0.0001f32.max((center.abs().max_element() + radius) * f32::EPSILON * 8.0)
+}
+
 fn verify_bvh(
     out: &[BvhNode],
     cull_data: &[TempMeshletCullData],
@@ -1016,7 +1073,7 @@ fn verify_bvh(
                 let sphere_error = (sphere.center - child.lod_bounds[i].center).length()
                     - (sphere.radius - child.lod_bounds[i].radius);
                 assert!(
-                    sphere_error <= 0.0001,
+                    sphere_error <= sphere_tolerance(Vec3A::from(sphere.center), sphere.radius),
                     "BVH lod spheres are not monotonic ({sphere_error})"
                 );
             }
@@ -1030,7 +1087,7 @@ fn verify_bvh(
                     .length()
                     - (sphere.radius - meshlet.lod_group_sphere.radius());
                 assert!(
-                    sphere_error <= 0.0001,
+                    sphere_error <= sphere_tolerance(Vec3A::from(sphere.center), sphere.radius),
                     "meshlet lod spheres are not monotonic: ({sphere_error})"
                 );
                 reachable[mid] = true;

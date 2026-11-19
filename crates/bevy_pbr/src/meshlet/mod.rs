@@ -50,7 +50,8 @@ use bevy_asset::{embedded_asset, AssetApp, AssetId, Handle};
 use bevy_camera::visibility::{self, Visibility, VisibilityClass};
 use bevy_core_pipeline::{
     core_3d::main_opaque_pass_3d,
-    prepass::{DeferredPrepass, MotionVectorPrepass, NormalPrepass},
+    deferred::node::early_deferred_prepass,
+    prepass::{node::early_prepass, DeferredPrepass, MotionVectorPrepass, NormalPrepass},
     schedule::{Core3d, Core3dSystems},
 };
 use bevy_derive::{Deref, DerefMut};
@@ -74,6 +75,23 @@ use bevy_shader::load_shader_library;
 use bevy_transform::components::Transform;
 use derive_more::From;
 use tracing::error;
+
+/// Switches for finding a fault in the meshlet passes: each turns one
+/// thing the renderer does to save work off, so that what it would draw
+/// without it can be seen and counted. All off by default.
+#[derive(
+    bevy_ecs::resource::Resource,
+    Clone,
+    Default,
+    bevy_render::extract_resource::ExtractResource,
+)]
+#[extract_app(RenderApp)]
+pub struct MeshletDebug {
+    /// Rasterize every shadow view every frame it is drawn in, also one
+    /// whose view and scene are unchanged and whose visibility buffer
+    /// would be kept.
+    pub rasterize_still_shadow_views: bool,
+}
 
 /// Provides a plugin for rendering large amounts of high-poly 3d meshes using an efficient GPU-driven method. See also [`MeshletMesh`].
 ///
@@ -152,7 +170,11 @@ impl Plugin for MeshletPlugin {
         embedded_asset!(app, "fill_counts.wesl");
 
         app.init_asset::<MeshletMesh>()
-            .register_asset_loader(MeshletMeshLoader);
+            .register_asset_loader(MeshletMeshLoader)
+            .init_resource::<MeshletDebug>()
+            .add_plugins(
+                bevy_render::extract_resource::ExtractResourcePlugin::<MeshletDebug>::default(),
+            );
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -198,13 +220,20 @@ impl Plugin for MeshletPlugin {
             .add_systems(
                 Core3d,
                 (
+                    // Before the ordinary prepass: the two write the view's
+                    // depth, and the first to ask for it clears it.
                     meshlet_visibility_buffer_raster
-                        .before(per_view_shadow_pass::<EARLY_SHADOW_PASS>),
+                        .before(per_view_shadow_pass::<EARLY_SHADOW_PASS>)
+                        .before(early_prepass),
+                    // After the first of the ordinary prepasses, which is the
+                    // one to clear the targets they share.
                     meshlet_prepass
                         .after(per_view_shadow_pass::<EARLY_SHADOW_PASS>)
+                        .after(early_prepass)
                         .in_set(Core3dSystems::Prepass),
                     meshlet_deferred_gbuffer_prepass
                         .after(meshlet_prepass)
+                        .after(early_deferred_prepass)
                         .in_set(Core3dSystems::Prepass),
                     meshlet_main_opaque_pass
                         .before(main_opaque_pass_3d)

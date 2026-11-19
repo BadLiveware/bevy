@@ -59,7 +59,7 @@ fn rasterize_cluster(
             let world_position = mesh_position_local_to_world(world_from_local, vec4(vertex_position, 1.0));
             let clip_position = view.clip_from_world * vec4(world_position.xyz, 1.0);
             let ndc_position = clip_position.xyz / clip_position.w;
-            let viewport_position_xy = ndc_to_uv(ndc_position.xy) * view.viewport.zw;
+            let viewport_position_xy = ndc_to_uv(ndc_position.xy) * view.main_pass_viewport.zw;
 
             // Write vertex to workgroup shared memory
             viewport_vertices[vertex_id] = vec3(viewport_position_xy, ndc_position.z);
@@ -73,13 +73,26 @@ fn rasterize_cluster(
     let index_ids = meshlet.start_index_id + (triangle_id * 3u) + vec3(0u, 1u, 2u);
     let vertex_ids = vec3(get_meshlet_vertex_id(index_ids[0]), get_meshlet_vertex_id(index_ids[1]), get_meshlet_vertex_id(index_ids[2]));
     let vertex_0 = viewport_vertices[vertex_ids[2]];
-    let vertex_1 = viewport_vertices[vertex_ids[1]];
-    let vertex_2 = viewport_vertices[vertex_ids[0]];
+    var vertex_1 = viewport_vertices[vertex_ids[1]];
+    var vertex_2 = viewport_vertices[vertex_ids[0]];
     let packed_ids = (cluster_id << 7u) | triangle_id;
 
-    // Backface culling
-    let triangle_double_area = edge_function(vertex_0.xy, vertex_1.xy, vertex_2.xy);
+    // Backface culling, in the view of a camera. A shadow view draws both
+    // sides, as the hardware rasterizer does (its pipelines cull nothing)
+    // and as a sheet with one side must to cast a shadow: a triangle turned
+    // away is drawn the other way round.
+    var triangle_double_area = edge_function(vertex_0.xy, vertex_1.xy, vertex_2.xy);
+@if(MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT)
     if triangle_double_area <= 0.0 { return; }
+@if(!MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT) {
+    if triangle_double_area == 0.0 { return; }
+    if triangle_double_area < 0.0 {
+        let swapped = vertex_1;
+        vertex_1 = vertex_2;
+        vertex_2 = swapped;
+        triangle_double_area = -triangle_double_area;
+    }
+}
 
     // Setup triangle gradients
     let w_x = vec3(vertex_1.y - vertex_2.y, vertex_2.y - vertex_0.y, vertex_0.y - vertex_1.y);
@@ -95,8 +108,8 @@ fn rasterize_cluster(
     var max_y = ceil(max3(vertex_0.y, vertex_1.y, vertex_2.y));
     min_x = max(min_x, 0.0);
     min_y = max(min_y, 0.0);
-    max_x = min(max_x, view.viewport.z - 1.0);
-    max_y = min(max_y, view.viewport.w - 1.0);
+    max_x = min(max_x, view.main_pass_viewport.z - 1.0);
+    max_y = min(max_y, view.main_pass_viewport.w - 1.0);
 
     // Setup initial triangle equations
     let starting_pixel = vec2(min_x, min_y) + 0.5;

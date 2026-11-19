@@ -11,12 +11,14 @@ import package::{
         get_meshlet_vertex_position,
         get_meshlet_vertex_normal,
         get_meshlet_vertex_uv,
+        get_meshlet_vertex_color,
+        get_meshlet_lod_level,
     },
     render::{
         mesh_view_bindings::view,
         mesh_functions::mesh_position_local_to_world,
         mesh_types::Mesh,
-        view_transformations::{position_world_to_clip, frag_coord_to_ndc},
+        view_transformations::{position_world_to_clip, uv_to_ndc},
     },
 };
 import bevy_render::maths::{affine3_to_square, mat2x4_f32_to_mat3x3_unpack};
@@ -90,8 +92,14 @@ struct VertexOutput {
     ddx_uv: vec2<f32>,
     ddy_uv: vec2<f32>,
     world_tangent: vec4<f32>,
+    color: vec4<f32>,
     mesh_flags: u32,
     cluster_id: u32,
+    /// The triangle's index within its meshlet (0 to 127).
+    triangle_id: u32,
+    /// The meshlet's level of detail: how many times its triangles were simplified from the
+    /// source mesh's (0: the source's own).
+    lod_level: u32,
     material_bind_group_slot: u32,
     @if(PREPASS_FRAGMENT && MOTION_VECTOR_PREPASS)
     motion_vector: vec2<f32>,
@@ -121,11 +129,15 @@ fn resolve_vertex_output(frag_coord: vec4<f32>) -> VertexOutput {
     let world_position_1 = mesh_position_local_to_world(world_from_local, vec4(vertex_1.position, 1.0));
     let world_position_2 = mesh_position_local_to_world(world_from_local, vec4(vertex_2.position, 1.0));
 
-    let frag_coord_ndc = frag_coord_to_ndc(frag_coord).xy;
+    // Within the main pass's viewport, which is where this pixel was drawn
+    // (`frag_coord_to_ndc` goes by the whole viewport).
+    let frag_coord_ndc = uv_to_ndc(
+        (frag_coord.xy - view.main_pass_viewport.xy) / view.main_pass_viewport.zw
+    );
     let partial_derivatives = compute_partial_derivatives(
         array(world_position_0, world_position_1, world_position_2),
         frag_coord_ndc,
-        2.0 / view.viewport.zw,
+        2.0 / view.main_pass_viewport.zw,
     );
 
     let world_position = mat3x4(world_position_0, world_position_1, world_position_2) * partial_derivatives.barycentrics;
@@ -149,6 +161,8 @@ fn resolve_vertex_output(frag_coord: vec4<f32>) -> VertexOutput {
 
     let world_tangent = calculate_world_tangent(world_normal, ddx_world_position, ddy_world_position, ddx_uv, ddy_uv);
 
+    let color = mat3x4(vertex_0.color, vertex_1.color, vertex_2.color) * partial_derivatives.barycentrics;
+
     var motion_vector: vec2<f32>;
 @if(PREPASS_FRAGMENT && MOTION_VECTOR_PREPASS) {
     let previous_world_from_local = affine3_to_square(instance_uniform.previous_world_from_local);
@@ -167,8 +181,11 @@ fn resolve_vertex_output(frag_coord: vec4<f32>) -> VertexOutput {
     out.ddx_uv = ddx_uv;
     out.ddy_uv = ddy_uv;
     out.world_tangent = world_tangent;
+    out.color = color;
     out.mesh_flags = instance_uniform.flags;
     out.cluster_id = instance_id ^ meshlet_id;
+    out.triangle_id = triangle_id;
+    out.lod_level = get_meshlet_lod_level(&meshlet);
     out.material_bind_group_slot = instance_uniform.material_and_lightmap_bind_group_slot & 0xffffu;
     @if(PREPASS_FRAGMENT && MOTION_VECTOR_PREPASS)
     out.motion_vector = motion_vector;
@@ -180,6 +197,7 @@ struct MeshletVertex {
     position: vec3<f32>,
     normal: vec3<f32>,
     uv: vec2<f32>,
+    color: vec4<f32>,
 }
 
 @if(MESHLET_MESH_MATERIAL_PASS)
@@ -188,6 +206,7 @@ fn load_vertex(meshlet: ptr<function, Meshlet>, vertex_id: u32) -> MeshletVertex
         get_meshlet_vertex_position(meshlet, vertex_id),
         get_meshlet_vertex_normal(meshlet, vertex_id),
         get_meshlet_vertex_uv(meshlet, vertex_id),
+        get_meshlet_vertex_color(meshlet, vertex_id),
     );
 }
 
