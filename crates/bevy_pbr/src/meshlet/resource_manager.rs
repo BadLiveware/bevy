@@ -895,7 +895,7 @@ pub fn prepare_meshlet_per_frame_resources(
         commands.entity(view_entity).insert(MeshletViewResources {
             scene_instance_count: instance_manager.scene_instance_count,
             rightmost_slot: resource_manager.cull_queue_rightmost_slot,
-            lod_error_pixels: lod_error.map_or(1.0, |e| e.0),
+            lod_error_pixels: lod_error.as_ref().map_or(1.0, |e| e.0),
             max_bvh_depth: instance_manager.max_bvh_depth,
             instance_visibility,
             dummy_render_target,
