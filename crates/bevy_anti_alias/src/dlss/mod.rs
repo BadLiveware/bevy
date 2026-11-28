@@ -385,8 +385,14 @@ enum DlssPerfQualityModeRemoteReflect {
     UltraPerformance,
 }
 
-#[derive(Resource)]
-struct DlssSdk(Arc<Mutex<dlss_wgpu::DlssSdk>>);
+/// The application's DLSS SDK, in the render world: made once when DLSS is
+/// supported, absent otherwise.
+///
+/// For rendering code that makes DLSS contexts of its own with `dlss_wgpu`
+/// (an upscaler run from its own pass), beside those of the [`Dlss`]
+/// component. The SDK is made once per application, so they share it.
+#[derive(Resource, Clone)]
+pub struct DlssSdk(pub Arc<Mutex<dlss_wgpu::DlssSdk>>);
 
 /// Application-specific ID for DLSS.
 ///
