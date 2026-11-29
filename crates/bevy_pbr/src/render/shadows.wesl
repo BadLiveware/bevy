@@ -112,7 +112,19 @@ fn fetch_spot_shadow(
     // If soft shadows are enabled, use the PCSS path.
     let array_index = i32(light_id) + view_bindings::lights.spot_light_shadowmap_offset;
     if ((*light).soft_shadow_size > 0.0) {
+        @if(NO_ARRAY_TEXTURES_SUPPORT)
         return sample_shadow_map_pcss(
+            view_bindings::directional_shadow_textures,
+            shadow_uv,
+            depth,
+            array_index,
+            frag_coord_xy,
+            SPOT_SHADOW_TEXEL_SIZE,
+            (*light).soft_shadow_size,
+        );
+        @else
+        return sample_shadow_map_pcss(
+            view_bindings::spot_shadow_textures,
             shadow_uv,
             depth,
             array_index,
@@ -122,7 +134,18 @@ fn fetch_spot_shadow(
         );
     }
 
+    @if(NO_ARRAY_TEXTURES_SUPPORT)
     return sample_shadow_map(
+        view_bindings::directional_shadow_textures,
+        shadow_uv,
+        depth,
+        array_index,
+        frag_coord_xy,
+        SPOT_SHADOW_TEXEL_SIZE,
+    );
+    @else
+    return sample_shadow_map(
+        view_bindings::spot_shadow_textures,
         shadow_uv,
         depth,
         array_index,
@@ -201,6 +224,7 @@ fn sample_directional_cascade(
     // If soft shadows are enabled, use the PCSS path.
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_map_pcss(
+            view_bindings::directional_shadow_textures,
             light_local.xy,
             light_local.z,
             array_index,
@@ -211,6 +235,7 @@ fn sample_directional_cascade(
     }
 
     return sample_shadow_map(
+        view_bindings::directional_shadow_textures,
         light_local.xy,
         light_local.z,
         array_index,

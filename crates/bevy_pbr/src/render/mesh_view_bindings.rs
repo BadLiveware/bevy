@@ -58,7 +58,7 @@ use crate::{
     GpuClusteredLights, GpuFog, GpuLights, LightMeta, LightProbesBuffer, LightProbesUniform,
     MeshPipeline, MeshPipelineKey, RenderViewLightProbes, ScreenSpaceAmbientOcclusionResources,
     ScreenSpaceReflectionsBuffer, ScreenSpaceReflectionsUniform, ShadowSamplers,
-    ViewClusterBindings, ViewShadowBindings, ViewTransmissionTexture,
+    GivenDirectionalShadow, ViewClusterBindings, ViewShadowBindings, ViewTransmissionTexture,
     CLUSTERED_FORWARD_STORAGE_BUFFER_COUNT,
 };
 
@@ -302,6 +302,13 @@ fn layout_entries(
             // Directional Shadow Texture Array Linear Sampler
             #[cfg(feature = "experimental_pbr_pcss")]
             (7, sampler(SamplerBindingType::Filtering)),
+            // Spot Shadow Texture Array
+            #[cfg(any(
+                not(feature = "webgl"),
+                not(target_arch = "wasm32"),
+                feature = "webgpu"
+            ))]
+            (39, texture_2d_array(TextureSampleType::Depth)),
             // PointLights
             (
                 8,
@@ -648,6 +655,7 @@ pub fn prepare_mesh_view_bind_groups(
         Entity,
         Option<&ExtractedCamera>,
         &ViewShadowBindings,
+        Option<&GivenDirectionalShadow>,
         &ViewClusterBindings,
         &Msaa,
         (
@@ -724,6 +732,7 @@ pub fn prepare_mesh_view_bind_groups(
             entity,
             camera,
             shadow_bindings,
+            given_shadow,
             cluster_bindings,
             msaa,
             (ssao_resources, ambient_occlusion_given),
@@ -779,10 +788,22 @@ pub fn prepare_mesh_view_bind_groups(
                 (3, &shadow_samplers.point_light_comparison_sampler),
                 #[cfg(feature = "experimental_pbr_pcss")]
                 (4, &shadow_samplers.point_light_linear_sampler),
-                (5, &shadow_bindings.directional_light_depth_texture_view),
+                // (The view's own directional shadow maps, where they are given.)
+                (
+                    5,
+                    given_shadow.map_or(&shadow_bindings.directional_light_depth_texture_view, |given| {
+                        &given.texture_view
+                    }),
+                ),
                 (6, &shadow_samplers.directional_light_comparison_sampler),
                 #[cfg(feature = "experimental_pbr_pcss")]
                 (7, &shadow_samplers.directional_light_linear_sampler),
+                #[cfg(any(
+                    not(feature = "webgl"),
+                    not(target_arch = "wasm32"),
+                    feature = "webgpu"
+                ))]
+                (39, &shadow_bindings.directional_light_depth_texture_view),
                 (8, clusterable_objects_binding.clone()),
                 (
                     9,
