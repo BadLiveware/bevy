@@ -1000,6 +1000,52 @@ pub struct ShadowView {
     pub pass_name: String,
 }
 
+/// On a view in the render world: a directional light's shadow maps for this
+/// view, made by the app, in place of those the engine would draw.
+///
+/// The engine makes no shadow views for the light on this view and draws
+/// nothing for it; the view's lighting samples the light's cascades from
+/// `texture_view` at `first_layer` onwards, by the cascades given here. The
+/// light's `shadow_maps_enabled` may be false, so that the engine does none of
+/// its own work for the light (its cascades, their culling); the light is
+/// shadowed on this view all the same. Its biases, softness and the
+/// cascades' overlap are the light's own.
+///
+/// A view binds one texture of directional shadow maps, so on a view with
+/// this component every other directional light is drawn without shadows.
+/// Spot lights' shadow maps stay the engine's (`spot_shadow_textures`).
+///
+/// The cascades are read when the lights are prepared
+/// (`RenderSystems::CreateViews`); the texture when the view's bind group
+/// is made (`RenderSystems::PrepareBindGroups`), so it may be put in until
+/// then. It needs array textures (not WebGL 2, where a view binds one 2D
+/// depth texture for its directional and spot lights alike).
+#[derive(Component, Clone)]
+pub struct GivenDirectionalShadow {
+    /// The light (its entity in the render world).
+    pub light: Entity,
+    /// A 2D array of depth (`CORE_3D_SHADOW_MAP_FORMAT`), one layer a
+    /// cascade.
+    pub texture_view: TextureView,
+    /// The layer of the first cascade, counted from the first layer of
+    /// `texture_view`.
+    pub first_layer: u32,
+    /// Nearest first; at most [`MAX_CASCADES_PER_LIGHT`] are read.
+    pub cascades: Vec<GivenCascade>,
+}
+
+/// One cascade of a [`GivenDirectionalShadow`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GivenCascade {
+    /// From the world to the cascade's clip space (reverse z, as the
+    /// engine's own cascades).
+    pub clip_from_world: Mat4,
+    /// The size of a texel of its map in the world.
+    pub texel_size: f32,
+    /// How far from the view it reaches, as a depth in the view.
+    pub far_bound: f32,
+}
+
 #[derive(Component)]
 pub struct ViewShadowBindings {
     pub point_light_depth_texture: Texture,
@@ -1063,6 +1109,7 @@ pub fn prepare_lights(
             Option<&RenderLayers>,
             Has<NoIndirectDrawing>,
             Option<&AmbientLight>,
+            Option<&GivenDirectionalShadow>,
         ),
         With<Camera3d>,
     >,
@@ -1447,6 +1494,7 @@ pub fn prepare_lights(
         maybe_layers,
         _no_indirect_drawing,
         _maybe_ambient_override,
+        given_shadow,
     ) in sorted_cameras
         .0
         .iter()
@@ -1457,7 +1505,12 @@ pub fn prepare_lights(
 
         for light_entity in directional_light_entities.iter() {
             let (_, _, light, light_render_layers) = directional_lights.get(*light_entity).unwrap();
-            if light.shadow_maps_enabled && light_render_layers.intersects(render_layers) {
+            // (A view with given maps draws no directional light's into the
+            // engine's.)
+            if light.shadow_maps_enabled
+                && light_render_layers.intersects(render_layers)
+                && given_shadow.is_none()
+            {
                 num_directional_cascades_for_this_view += light
                     .cascade_shadow_config
                     .bounds
@@ -1724,6 +1777,7 @@ pub fn prepare_lights(
         maybe_layers,
         no_indirect_drawing,
         maybe_ambient_override,
+        given_shadow,
     ) in sorted_cameras
         .0
         .iter()
@@ -1757,6 +1811,15 @@ pub fn prepare_lights(
         };
         let ambient_light = maybe_ambient_override.unwrap_or(&ambient_light);
 
+        if let Some(given) = given_shadow
+            && !directional_light_entities.contains(&given.light)
+        {
+            warn_once!(
+                "GivenDirectionalShadow names {}, which is no directional light: the view's directional lights are drawn without shadows",
+                given.light
+            );
+        }
+
         let mut gpu_directional_lights = [GpuDirectionalLight::default(); MAX_DIRECTIONAL_LIGHTS];
         let mut num_directional_cascades_enabled_for_this_view = 0usize;
         let mut num_directional_lights_for_this_view = 0usize;
@@ -1778,9 +1841,13 @@ pub fn prepare_lights(
 
             let mut flags = DirectionalLightFlags::NONE;
 
+            // The view's own maps for this light, where they are given; and
+            // on such a view no other directional light is shadowed.
+            let given = given_shadow.filter(|given| given.light == *light_entity);
+
             // Lights are sorted, volumetric and shadow enabled lights are first
             if light.volumetric
-                && light.shadow_maps_enabled
+                && (light.shadow_maps_enabled || given.is_some())
                 && (index < directional_volumetric_enabled_count)
             {
                 flags |= DirectionalLightFlags::VOLUMETRIC;
@@ -1788,7 +1855,10 @@ pub fn prepare_lights(
 
             // Shadow enabled lights are second
             let mut num_cascades = 0;
-            if light.shadow_maps_enabled {
+            if let Some(given) = given {
+                flags |= DirectionalLightFlags::SHADOW_MAPS_ENABLED;
+                num_cascades = given.cascades.len().min(MAX_CASCADES_PER_LIGHT);
+            } else if light.shadow_maps_enabled && given_shadow.is_none() {
                 let cascades = light
                     .cascade_shadow_config
                     .bounds
@@ -1825,7 +1895,10 @@ pub fn prepare_lights(
                 shadow_normal_bias: light.shadow_normal_bias,
                 num_cascades: num_cascades as u32,
                 cascades_overlap_proportion: light.cascade_shadow_config.overlap_proportion,
-                depth_texture_base_index: num_directional_cascades_enabled_for_this_view as u32,
+                depth_texture_base_index: given.map_or(
+                    num_directional_cascades_enabled_for_this_view as u32,
+                    |given| given.first_layer,
+                ),
                 sun_disk_angular_size: light.sun_disk_angular_size,
                 sun_disk_intensity: light.sun_disk_intensity,
                 decal_index: decals
@@ -1834,7 +1907,9 @@ pub fn prepare_lights(
                     .and_then(|index| index.try_into().ok())
                     .unwrap_or(u32::MAX),
             };
-            num_directional_cascades_enabled_for_this_view += num_cascades;
+            if given.is_none() {
+                num_directional_cascades_enabled_for_this_view += num_cascades;
+            }
         }
 
         let mut ambient_light_flags = AmbientLightFlags::NONE;
@@ -1910,6 +1985,26 @@ pub fn prepare_lights(
 
             // Only deal with cascades when shadows are enabled.
             if (gpu_light.flags & DirectionalLightFlags::SHADOW_MAPS_ENABLED.bits()) == 0u32 {
+                if let Some(entities) = light_view_entities.remove(&entity) {
+                    despawn_entities(&mut commands, entities);
+                }
+                continue;
+            }
+
+            // Maps given for this view: their cascades, and nothing drawn.
+            if let Some(given) = given_shadow.filter(|given| given.light == *light_entity) {
+                for (cascade_index, cascade) in given
+                    .cascades
+                    .iter()
+                    .take(MAX_CASCADES_PER_LIGHT)
+                    .enumerate()
+                {
+                    gpu_light.cascades[cascade_index] = GpuDirectionalCascade {
+                        clip_from_world: cascade.clip_from_world,
+                        texel_size: cascade.texel_size,
+                        far_bound: cascade.far_bound,
+                    };
+                }
                 if let Some(entities) = light_view_entities.remove(&entity) {
                     despawn_entities(&mut commands, entities);
                 }
