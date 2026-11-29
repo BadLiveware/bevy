@@ -20,7 +20,7 @@ import package::atmosphere::{
 };
 import package::render::mesh_functions::{get_world_from_local, mesh_position_local_to_clip};
 import package::render::mesh_view_bindings::{
-    globals, lights, view, clustered_lights,
+    globals, lights, view, clustered_lights, directional_shadow_textures,
     atmosphere, atmosphere_transmittance_texture, atmosphere_transmittance_sampler
 };
 import package::render::mesh_view_types::{
@@ -294,7 +294,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                 let cascade = &(*light).cascades[cascade_index];
                 let array_index = i32((*light).depth_texture_base_index + cascade_index);
                 local_light_attenuation =
-                    sample_shadow_map_hardware(light_local.xy, light_local.z, array_index);
+                    sample_shadow_map_hardware(directional_shadow_textures, light_local.xy, light_local.z, array_index);
             }
 
             if (local_light_attenuation != 0.0) {
@@ -503,7 +503,18 @@ fn fetch_spot_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, fra
     // 0.1 must match POINT_LIGHT_NEAR_Z
     let depth = 0.1 / -projected_position.z;
 
+    @if(NO_ARRAY_TEXTURES_SUPPORT)
     return sample_shadow_map(
+        directional_shadow_textures,
+        shadow_uv,
+        depth,
+        i32(light_id) + lights.spot_light_shadowmap_offset,
+        frag_coord_xy,
+        SPOT_SHADOW_TEXEL_SIZE
+    );
+    @else
+    return sample_shadow_map(
+        package::render::mesh_view_bindings::spot_shadow_textures,
         shadow_uv,
         depth,
         i32(light_id) + lights.spot_light_shadowmap_offset,

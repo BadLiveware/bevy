@@ -24,6 +24,11 @@ enable wgpu_binding_array;
 @group(0) @binding(6) var directional_shadow_textures_comparison_sampler: sampler_comparison;
 @if(PCSS_SAMPLERS_AVAILABLE)
 @group(0) @binding(7) var directional_shadow_textures_linear_sampler: sampler;
+// The spot lights' shadow maps: the texture bound to `directional_shadow_textures`,
+// bound apart so that a view may sample its directional lights' maps elsewhere.
+// (Without array textures, spot lights read `directional_shadow_textures`.)
+@if(!NO_ARRAY_TEXTURES_SUPPORT)
+@group(0) @binding(39) var spot_shadow_textures: texture_depth_2d_array;
 
 @if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3) {
 @group(0) @binding(8) var<storage> clustered_lights: types::ClusteredLights;
