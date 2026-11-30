@@ -51,7 +51,7 @@ use bevy_ecs::{
     component::Component,
     entity::Entity,
     query::{Changed, With},
-    schedule::IntoScheduleConfigs,
+    schedule::{IntoScheduleConfigs, SystemSet},
     system::{Commands, Query},
 };
 use bevy_light::{atmosphere::ScatteringMedium, Atmosphere};
@@ -95,6 +95,14 @@ use self::resources::{
 
 #[doc(hidden)]
 pub struct AtmospherePlugin;
+
+/// The set the pass that draws the sky, and the air over what the main
+/// opaque pass drew, into the main picture is in (in [`Core3d`], after
+/// the main opaque pass and before the main transparent pass), so that
+/// another pass can be ordered against it: one that reads the main picture
+/// with the sky in it, or draws what the sky's haze should not lie over.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RenderSkySystems;
 
 impl Plugin for AtmospherePlugin {
     fn build(&self, app: &mut App) {
@@ -195,6 +203,7 @@ impl Plugin for AtmospherePlugin {
                         .after(Core3dSystems::Prepass)
                         .before(Core3dSystems::MainPass),
                     render_sky
+                        .in_set(RenderSkySystems)
                         .after(main_opaque_pass_3d)
                         .before(main_transparent_pass_3d),
                 ),
