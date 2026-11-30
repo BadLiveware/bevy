@@ -1,5 +1,7 @@
 use crate::contact_shadows::ContactShadows;
-use crate::{resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world};
+use crate::{
+    resources::prepare_atmosphere_buffers, skin::skin_uniforms_from_world, GivenAtmosphere,
+};
 use alloc::sync::Arc;
 use bevy_asset::uuid::Uuid;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetId, AssetIndex, AssetServer};
@@ -387,7 +389,7 @@ pub fn check_views_need_specialization(
         ),
         (
             Has<OrderIndependentTransparencySettings>,
-            Has<ExtractedAtmosphere>,
+            (Has<ExtractedAtmosphere>, Has<GivenAtmosphere>),
             Has<ScreenSpaceReflectionsUniform>,
             Has<ContactShadows>,
         ),
@@ -409,7 +411,7 @@ pub fn check_views_need_specialization(
         projection,
         distance_fog,
         (has_environment_maps, has_irradiance_volumes),
-        (has_oit, has_atmosphere, has_ssr, has_contact_shadows),
+        (has_oit, (has_engines_atmosphere, has_given_atmosphere), has_ssr, has_contact_shadows),
     ) in views.iter_mut()
     {
         seen_views.insert(view.retained_view_entity);
@@ -453,7 +455,7 @@ pub fn check_views_need_specialization(
             view_key |= MeshPipelineKey::OIT_ENABLED;
         }
 
-        if has_atmosphere {
+        if has_engines_atmosphere || has_given_atmosphere {
             view_key |= MeshPipelineKey::ATMOSPHERE;
         }
 
