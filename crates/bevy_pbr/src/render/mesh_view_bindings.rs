@@ -54,9 +54,9 @@ use crate::{
     },
     prepass,
     resources::{AtmosphereBuffer, AtmosphereSampler, AtmosphereTextures, GpuAtmosphere},
-    Bluenoise, ExtractedAtmosphere, FogMeta, GlobalClusterableObjectMeta, GpuClusteredLights,
-    GpuFog, GpuLights, LightMeta, LightProbesBuffer, LightProbesUniform, MeshPipeline,
-    MeshPipelineKey, RenderViewLightProbes, ScreenSpaceAmbientOcclusionResources,
+    Bluenoise, ExtractedAtmosphere, FogMeta, GivenAtmosphere, GlobalClusterableObjectMeta,
+    GpuClusteredLights, GpuFog, GpuLights, LightMeta, LightProbesBuffer, LightProbesUniform,
+    MeshPipeline, MeshPipelineKey, RenderViewLightProbes, ScreenSpaceAmbientOcclusionResources,
     ScreenSpaceReflectionsBuffer, ScreenSpaceReflectionsUniform, ShadowSamplers,
     ViewClusterBindings, ViewShadowBindings, ViewTransmissionTexture,
     CLUSTERED_FORWARD_STORAGE_BUFFER_COUNT,
@@ -660,7 +660,7 @@ pub fn prepare_mesh_view_bind_groups(
             Option<&RenderViewLightProbes<EnvironmentMapLight>>,
             Option<&RenderViewLightProbes<IrradianceVolume>>,
         ),
-        Has<ExtractedAtmosphere>,
+        (Has<ExtractedAtmosphere>, Option<&GivenAtmosphere>),
         (
             &ViewUniformOffset,
             &ViewLightsUniformOffset,
@@ -730,7 +730,7 @@ pub fn prepare_mesh_view_bind_groups(
             atmosphere_buffer,
             tonemapping,
             (render_view_environment_maps, render_view_irradiance_volumes),
-            has_atmosphere,
+            (has_atmosphere, given_atmosphere),
             (
                 view_uniform_offset,
                 view_lights_offset,
@@ -825,7 +825,14 @@ pub fn prepare_mesh_view_bind_groups(
                 ));
             }
 
-            if has_atmosphere
+            if let Some(given) = given_atmosphere {
+                layout_key |= MeshPipelineViewLayoutKey::ATMOSPHERE;
+                entries = entries.extend_with_indices((
+                    (31, &given.transmittance),
+                    (32, &given.sampler),
+                    (33, given.atmosphere.as_entire_binding()),
+                ));
+            } else if has_atmosphere
                 && let Some(atmosphere_textures) = atmosphere_textures
                 && let Some(atmosphere_buffer) = atmosphere_buffer
                 && let Some(atmosphere_sampler) = atmosphere_sampler.as_ref()

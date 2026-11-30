@@ -273,6 +273,35 @@ pub struct ExtractedAtmosphere {
     pub world_to_atmosphere: Mat4,
 }
 
+/// An atmosphere made elsewhere, that a view's materials light the sun
+/// through. Put it on a view in the render world, and the view's meshes
+/// are specialized with the `ATMOSPHERE` shader def and bind these at the
+/// places the engine binds its own (31 to 33): each directional light is
+/// dimmed by the transmittance from the fragment to the top of the air,
+/// as with the engine's [`ExtractedAtmosphere`].
+///
+/// For an app that makes its sky and its tables itself, without the
+/// engine's atmosphere on the camera. Where a view has both, this one is
+/// bound. It must be on the view by [`RenderSystems::PrepareAssets`] of
+/// its first frame, since the view's pipelines are keyed by its presence;
+/// its contents may be replaced until [`RenderSystems::PrepareBindGroups`].
+///
+/// [`RenderSystems::PrepareAssets`]: bevy_render::RenderSystems::PrepareAssets
+/// [`RenderSystems::PrepareBindGroups`]: bevy_render::RenderSystems::PrepareBindGroups
+#[derive(Clone, Component)]
+pub struct GivenAtmosphere {
+    /// The transmittance from a point to the top of the air, laid out as
+    /// the engine's transmittance LUT is (Bruneton and Neyret's mapping of
+    /// the radius and the zenith cosine, `transmittance_lut_r_mu_to_uv`).
+    pub transmittance: bevy_render::render_resource::TextureView,
+    /// A filtering sampler for it.
+    pub sampler: bevy_render::render_resource::Sampler,
+    /// A storage buffer holding one [`resources::GpuAtmosphere`]: the
+    /// planet's radii, the ground's albedo, and the transform from the
+    /// view's world space (about its render origin) to the planet's.
+    pub atmosphere: bevy_render::render_resource::Buffer,
+}
+
 /// This component controls the resolution of the atmosphere LUTs, and
 /// how many samples are used when computing them.
 ///
