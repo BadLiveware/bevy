@@ -54,12 +54,12 @@ use crate::{
     },
     prepass,
     resources::{AtmosphereBuffer, AtmosphereSampler, AtmosphereTextures, GpuAtmosphere},
-    Bluenoise, ExtractedAtmosphere, FogMeta, GlobalClusterableObjectMeta, GpuClusteredLights,
-    GpuFog, GpuLights, LightMeta, LightProbesBuffer, LightProbesUniform, MeshPipeline,
-    MeshPipelineKey, RenderViewLightProbes, ScreenSpaceAmbientOcclusionResources,
-    ScreenSpaceReflectionsBuffer, ScreenSpaceReflectionsUniform, ShadowSamplers,
-    GivenDirectionalShadow, ViewClusterBindings, ViewShadowBindings, ViewTransmissionTexture,
-    CLUSTERED_FORWARD_STORAGE_BUFFER_COUNT,
+    Bluenoise, ExtractedAtmosphere, FogMeta, GivenDirectionalShadow, GivenLampShadowMaps,
+    GlobalClusterableObjectMeta, GpuClusteredLights, GpuFog, GpuLights, LightMeta,
+    LightProbesBuffer, LightProbesUniform, MeshPipeline, MeshPipelineKey, RenderViewLightProbes,
+    ScreenSpaceAmbientOcclusionResources, ScreenSpaceReflectionsBuffer,
+    ScreenSpaceReflectionsUniform, ShadowSamplers, ViewClusterBindings, ViewShadowBindings,
+    ViewTransmissionTexture, CLUSTERED_FORWARD_STORAGE_BUFFER_COUNT,
 };
 
 #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
@@ -689,10 +689,11 @@ pub fn prepare_mesh_view_bind_groups(
     tonemapping_luts: Res<TonemappingLuts>,
     light_probes_buffer: Res<LightProbesBuffer>,
     visibility_ranges: Res<RenderVisibilityRanges>,
-    (ssr_buffer, contact_shadows_buffer, oit_buffers): (
+    (ssr_buffer, contact_shadows_buffer, oit_buffers, given_lamps): (
         Res<ScreenSpaceReflectionsBuffer>,
         Res<ContactShadowsBuffer>,
         Res<OitBuffers>,
+        Option<Res<GivenLampShadowMaps>>,
     ),
     (decals_buffer, render_decals, atmosphere_sampler, blue_noise, area_light_luts, dfg_lut): (
         Res<DecalsBuffer>,
@@ -708,6 +709,13 @@ pub fn prepare_mesh_view_bind_groups(
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
     mut entries_binding_array_cache: bevy_ecs::system::Local<Vec<BindGroupEntry>>,
 ) {
+    // (Given lamps' maps need cube array textures: without them, the
+    // engine's own.)
+    #[cfg(any(
+        target_abi = "sim",
+        all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu"))
+    ))]
+    let given_lamps = given_lamps.filter(|_| false);
     if let (
         Some(view_binding),
         Some(light_binding),
@@ -781,7 +789,15 @@ pub fn prepare_mesh_view_bind_groups(
             entries = entries.extend_with_indices((
                 (0, view_binding.clone()),
                 (1, light_binding.clone()),
-                (2, &shadow_bindings.point_light_depth_texture_view),
+                // (The point lights' maps, where they are given.)
+                (
+                    2,
+                    given_lamps
+                        .as_ref()
+                        .map_or(&shadow_bindings.point_light_depth_texture_view, |given| {
+                            &given.point_texture_view
+                        }),
+                ),
                 (3, &shadow_samplers.point_light_comparison_sampler),
                 #[cfg(feature = "experimental_pbr_pcss")]
                 (4, &shadow_samplers.point_light_linear_sampler),
@@ -800,7 +816,14 @@ pub fn prepare_mesh_view_bind_groups(
                     not(target_arch = "wasm32"),
                     feature = "webgpu"
                 ))]
-                (39, &shadow_bindings.directional_light_depth_texture_view),
+                // (The spot lights' maps, where they are given.)
+                (
+                    39,
+                    given_lamps.as_ref().map_or(
+                        &shadow_bindings.directional_light_depth_texture_view,
+                        |given| &given.spot_texture_view,
+                    ),
+                ),
                 (8, clusterable_objects_binding.clone()),
                 (
                     9,
