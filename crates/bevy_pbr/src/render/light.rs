@@ -1052,6 +1052,49 @@ pub struct GivenCascade {
     pub far_bound: f32,
 }
 
+/// In the render world: the shadow maps of the point and spot lights, made by
+/// the app, in place of those the engine would draw.
+///
+/// The engine makes no shadow views for point or spot lights and draws
+/// nothing for them (it lets go of every one it had, a hidden light's too),
+/// and its own textures hold none of their maps. The views' lighting samples
+/// a point light's shadow from `point_texture_view`, a cube array, and a spot
+/// light's from `spot_texture_view`, a 2D array, both of depth
+/// (`CORE_3D_SHADOW_MAP_FORMAT`): the light at index `i` of the engine's
+/// order of clusterable objects (`GlobalClusterableObjectMeta::
+/// entity_to_index`) at cube `i` if it is a point light, at layer `i - n` if
+/// it is a spot light, where `n` is the number of point lights. That order is
+/// made by `prepare_lights` (point lights first, and of each kind those that
+/// cast shadows first, then the volumetric ones, then by entity), so the maps
+/// are drawn after it has run, by an app that reads the order there or works
+/// it out as the engine does.
+///
+/// Which lights cast shadows is each light's own `shadow_maps_enabled`, as
+/// many of them as the textures hold (`point_cubes`, `spot_layers`): a light
+/// past them is drawn without shadows, as one past the engine's own room is.
+/// Their biases, near planes and softness are the lights' own. The engine
+/// still finds, in the main world, the meshes each light that casts sees
+/// (`bevy_light`), which it does not use then.
+///
+/// The resource is read when the lights are prepared
+/// (`RenderSystems::CreateViews`), so it is put in or taken out before then;
+/// the texture views are bound with each view's bind group
+/// (`RenderSystems::PrepareBindGroups`), and may be replaced until then.
+/// Taken out, the engine draws its own maps again from the next time it
+/// prepares its lights. It needs cube array textures (not WebGL 2 nor the
+/// iOS simulator), and does nothing without them.
+#[derive(Resource, Clone)]
+pub struct GivenLampShadowMaps {
+    /// A cube array of depth: a cube for each point light that casts.
+    pub point_texture_view: TextureView,
+    /// How many cubes `point_texture_view` holds.
+    pub point_cubes: u32,
+    /// A 2D array of depth: a layer for each spot light that casts.
+    pub spot_texture_view: TextureView,
+    /// How many layers `spot_texture_view` holds.
+    pub spot_layers: u32,
+}
+
 #[derive(Component)]
 pub struct ViewShadowBindings {
     pub point_light_depth_texture: Texture,
@@ -1140,6 +1183,7 @@ pub fn prepare_lights(
         directional_lights,
         rect_lights,
         mut directional_light_view_entities,
+        mut unextracted_light_view_entities,
     ): (
         Query<(
             Entity,
@@ -1166,12 +1210,14 @@ pub fn prepare_lights(
         )>,
         Query<(Entity, &MainEntity, &ExtractedRectLight, &RenderLayers)>,
         Query<&mut DirectionalLightViewEntities>,
+        Query<&mut PointAndSpotLightViewEntities, Without<ExtractedPointLight>>,
     ),
     sorted_cameras: Res<SortedCameras>,
-    (gpu_preprocessing_support, decals, render_origin): (
+    (gpu_preprocessing_support, decals, render_origin, given_lamps): (
         Res<GpuPreprocessingSupport>,
         Option<Res<RenderClusteredDecals>>,
         Option<Res<RenderOrigin>>,
+        Option<Res<GivenLampShadowMaps>>,
     ),
     (existing_shadow_views, mut light_key_cache, mut specialized_shadow_material_pipeline_cache): (
         Query<&ShadowView>,
@@ -1272,6 +1318,21 @@ pub fn prepare_lights(
         *max_cascades_per_light_warning_emitted = true;
     }
 
+    // Point and spot lights' maps given by the app: the engine draws none of
+    // theirs, and as many lights cast as the given maps hold. (They need cube
+    // array textures.)
+    #[cfg(any(
+        target_abi = "sim",
+        all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu"))
+    ))]
+    let given_lamps = given_lamps.filter(|_| false);
+    let given_cubes = given_lamps
+        .as_ref()
+        .map_or(usize::MAX, |given| given.point_cubes as usize);
+    let given_spot_layers = given_lamps
+        .as_ref()
+        .map_or(usize::MAX, |given| given.spot_layers as usize);
+
     let point_light_count = point_lights
         .iter()
         .filter(|light| light.2.spot_light_angles.is_none())
@@ -1281,13 +1342,15 @@ pub fn prepare_lights(
         .iter()
         .filter(|(_, _, light, _, _, _)| light.volumetric && light.spot_light_angles.is_none())
         .count()
-        .min(max_texture_cubes);
+        .min(max_texture_cubes)
+        .min(given_cubes);
 
     let point_light_shadow_maps_count = point_lights
         .iter()
         .filter(|light| light.2.shadow_maps_enabled && light.2.spot_light_angles.is_none())
         .count()
-        .min(max_texture_cubes);
+        .min(max_texture_cubes)
+        .min(given_cubes);
 
     let directional_volumetric_enabled_count = directional_lights
         .iter()
@@ -1309,11 +1372,20 @@ pub fn prepare_lights(
         .count()
         .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
 
+    // (The engine keeps the spot lights' maps in its texture of the
+    // directional lights' cascades, after room for those; given maps are a
+    // texture of their own.)
+    let spot_light_room = if given_lamps.is_some() {
+        given_spot_layers.min(max_texture_array_layers)
+    } else {
+        max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT
+    };
+
     let spot_light_volumetric_enabled_count = point_lights
         .iter()
         .filter(|(_, _, light, _, _, _)| light.volumetric && light.spot_light_angles.is_some())
         .count()
-        .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
+        .min(spot_light_room);
 
     let spot_light_shadow_maps_count = point_lights
         .iter()
@@ -1321,7 +1393,28 @@ pub fn prepare_lights(
             light.shadow_maps_enabled && light.spot_light_angles.is_some()
         })
         .count()
-        .min(max_texture_array_layers - directional_shadow_enabled_count * MAX_CASCADES_PER_LIGHT);
+        .min(spot_light_room);
+
+    // With given maps, the engine's own textures hold none of the lights'
+    // (its texture of cubes, bound nowhere then, is a texel), and every view
+    // it had of a point or spot light is let go: also those of a light it no
+    // longer extracts (one hidden keeps its views).
+    let (own_point_light_maps, own_spot_light_maps, own_point_light_map_size) =
+        if given_lamps.is_some() {
+            for (_, _, _, mut views, _, _) in &mut point_lights {
+                despawn_entities(&mut commands, mem::take(&mut views.0));
+            }
+            for mut views in &mut unextracted_light_view_entities {
+                despawn_entities(&mut commands, mem::take(&mut views.0));
+            }
+            (0, 0, 1)
+        } else {
+            (
+                point_light_shadow_maps_count,
+                spot_light_shadow_maps_count,
+                point_light_shadow_map.size as u32,
+            )
+        };
 
     // Sort lights by
     // - point-light vs spot-light, so that we can iterate point lights and spot lights in contiguous blocks in the fragment shader,
@@ -1548,9 +1641,9 @@ pub fn prepare_lights(
         &render_device,
         TextureDescriptor {
             size: Extent3d {
-                width: point_light_shadow_map.size as u32,
-                height: point_light_shadow_map.size as u32,
-                depth_or_array_layers: point_light_shadow_maps_count.max(1) as u32 * 6,
+                width: own_point_light_map_size,
+                height: own_point_light_map_size,
+                depth_or_array_layers: own_point_light_maps.max(1) as u32 * 6,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1600,8 +1693,7 @@ pub fn prepare_lights(
                     .min(render_device.limits().max_texture_dimension_2d),
                 height: (directional_light_shadow_map.size as u32)
                     .min(render_device.limits().max_texture_dimension_2d),
-                depth_or_array_layers: (num_directional_cascades_enabled
-                    + spot_light_shadow_maps_count)
+                depth_or_array_layers: (num_directional_cascades_enabled + own_spot_light_maps)
                     .max(1) as u32,
             },
             mip_level_count: 1,
@@ -1653,7 +1745,8 @@ pub fn prepare_lights(
             (point_light_frusta, _),
         ) = point_lights.get_mut(*light_entity).unwrap();
 
-        if !light.shadow_maps_enabled {
+        // (Nor where its maps are given: none drawn by the engine.)
+        if !light.shadow_maps_enabled || given_lamps.is_some() {
             despawn_entities(
                 &mut commands,
                 mem::take(&mut point_and_spot_light_view_entities.0),
@@ -1728,7 +1821,8 @@ pub fn prepare_lights(
             (_, spot_light_frustum),
         ) = point_lights.get_mut(*light_entity).unwrap();
 
-        if !light.shadow_maps_enabled {
+        // (Nor where its maps are given: none drawn by the engine.)
+        if !light.shadow_maps_enabled || given_lamps.is_some() {
             despawn_entities(
                 &mut commands,
                 mem::take(&mut point_and_spot_light_view_entities.0),
@@ -1950,8 +2044,13 @@ pub fn prepare_lights(
             // spotlight shadow maps are stored in the directional light array, starting at num_directional_cascades_enabled.
             // the spot lights themselves start in the light array at point_light_count. so to go from light
             // index to shadow map index, we need to subtract point light count and add directional shadowmap count.
-            spot_light_shadowmap_offset: num_directional_cascades_enabled as i32
-                - point_light_count as i32,
+            // (Where the maps are given, they start at the given texture's first
+            // layer.)
+            spot_light_shadowmap_offset: if given_lamps.is_some() {
+                0
+            } else {
+                num_directional_cascades_enabled as i32
+            } - point_light_count as i32,
             ambient_light_flags: ambient_light_flags.bits(),
             n_rect_lights: 0,
             rect_lights: [GpuRectLight::default(); MAX_RECT_LIGHTS],
