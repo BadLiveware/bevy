@@ -1,6 +1,5 @@
-import bevy_render::view::View;
+import bevy_render::view::{View, uv_to_ndc};
 import package::fullscreen_vertex_shader::FullscreenVertexOutput;
-import bevy_pbr::render::view_transformations::uv_to_ndc;
 
 struct PreviousViewUniforms {
     view_from_world: mat4x4<f32>,
