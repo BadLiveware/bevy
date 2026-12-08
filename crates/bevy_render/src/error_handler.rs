@@ -124,11 +124,11 @@ pub type DeviceLostListener = Arc<dyn Fn(wgpu::DeviceLostReason, &str) + Send + 
 /// wgpu does that once its own queue is empty after the loss. wgpu calls
 /// the listeners from inside the call that lost the device, on that call's
 /// thread, and may hold its own locks meanwhile: a listener must not call
-/// wgpu, only see to what is its own. Each is called once, and let go
-/// after. A listener added once the device is lost is called at once, on
-/// the thread that adds it; one added while the listeners are being
-/// called (by one of them, or on another thread) is called after them, on
-/// the thread calling them.
+/// wgpu, only see to what is its own. Each is called once, in the order
+/// added, one at a time, and let go after. A listener added once the device
+/// is lost is called at once, on the thread that adds it, unless the
+/// listeners are being called (one of them adding it, or another thread):
+/// then after them, on the thread calling them.
 ///
 /// In the render world, made anew with each device: the listeners of one
 /// device are not carried over to the next.
@@ -150,36 +150,45 @@ impl DeviceLostListeners {
     /// device is already lost, it is called at once; while the listeners
     /// are being called, after them.
     pub fn add(&self, listener: impl Fn(wgpu::DeviceLostReason, &str) + Send + Sync + 'static) {
-        let listener: DeviceLostListener = Arc::new(listener);
         let lost = {
             let mut listening = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            match &listening.lost {
-                Some(lost) if !listening.calling => Some(lost.clone()),
-                _ => {
-                    listening.listeners.push(listener.clone());
-                    None
-                }
+            listening.listeners.push(Arc::new(listener));
+            if listening.lost.is_some() && !listening.calling {
+                listening.calling = true;
+                listening.lost.clone()
+            } else {
+                None
             }
         };
         if let Some((reason, message)) = lost {
-            call_listener(&listener, reason, &message);
+            self.call_waiting(reason, &message);
         }
     }
 
-    /// Calls each listener in the order they were added, outside the lock
-    /// (a listener may add another, called after them), and lets them go;
-    /// keeps the loss for those added later.
+    /// Keeps the loss for the listeners added later, and calls those added
+    /// so far, unless they are being called already.
     fn call(&self, reason: wgpu::DeviceLostReason, message: &str) {
-        {
+        let call = {
             let mut listening = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             listening.lost = Some((reason, message.to_owned()));
-            listening.calling = true;
+            !core::mem::replace(&mut listening.calling, true)
+        };
+        if call {
+            self.call_waiting(reason, message);
         }
+    }
+
+    /// Calls the listeners not yet called, in the order added, outside the
+    /// lock (a listener may add another, called after them), until none is
+    /// left, and lets them go. The caller has marked them as being called.
+    fn call_waiting(&self, reason: wgpu::DeviceLostReason, message: &str) {
         loop {
             let listeners = {
                 let mut listening = self.0.lock().unwrap_or_else(PoisonError::into_inner);
                 let listeners = core::mem::take(&mut listening.listeners);
-                listening.calling = !listeners.is_empty();
+                if listeners.is_empty() {
+                    listening.calling = false;
+                }
                 listeners
             };
             if listeners.is_empty() {
@@ -381,5 +390,22 @@ mod tests {
         // Added once the device is lost: called at once.
         listeners.add(note("e"));
         assert_eq!(*heard.lock().unwrap(), ["a", "b", "d", "c", "e"]);
+
+        // One added by a listener added late: after it, not inside it.
+        {
+            let listeners_in = listeners.clone();
+            let note_f = note("f");
+            let note_f_end = note("f-end");
+            let note_g = note("g");
+            listeners.add(move |reason, message| {
+                note_f(reason, message);
+                listeners_in.add(note_g.clone());
+                note_f_end(reason, message);
+            });
+        }
+        assert_eq!(
+            *heard.lock().unwrap(),
+            ["a", "b", "d", "c", "e", "f", "f-end", "g"]
+        );
     }
 }
