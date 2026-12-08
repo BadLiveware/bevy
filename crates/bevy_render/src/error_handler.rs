@@ -195,20 +195,28 @@ impl DeviceLostListeners {
                 return;
             }
             for listener in listeners {
-                call_listener(&listener, reason, message);
+                call_listener(listener, reason, message);
             }
         }
     }
 }
 
-/// Calls one listener: one that panics is logged, and does not keep the
-/// others, or the [`RenderErrorHandler`], from hearing of the loss.
-fn call_listener(listener: &DeviceLostListener, reason: wgpu::DeviceLostReason, message: &str) {
-    let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+/// Calls one listener and lets it go: one that panics, in its call or as it
+/// is dropped, is logged, and does not keep the others, or the
+/// [`RenderErrorHandler`], from hearing of the loss.
+fn call_listener(listener: DeviceLostListener, reason: wgpu::DeviceLostReason, message: &str) {
+    // (Moved in, so that it is dropped inside the call too.)
+    let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         listener(reason, message);
     }));
-    if called.is_err() {
+    if let Err(payload) = called {
         bevy_log::error!("A device-lost listener panicked");
+        // (A payload that panics as it is dropped is forgotten.)
+        if let Err(again) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            drop(payload);
+        })) {
+            core::mem::forget(again);
+        }
     }
 }
 
@@ -380,7 +388,21 @@ mod tests {
                 panic!("a listener that panics");
             });
         }
-        listeners.add(note("d"));
+        {
+            // One that panics as it is let go.
+            struct PanicsOnDrop;
+            impl Drop for PanicsOnDrop {
+                fn drop(&mut self) {
+                    panic!("a listener that panics as it is let go");
+                }
+            }
+            let note_d = note("d");
+            let panics = PanicsOnDrop;
+            listeners.add(move |reason, message| {
+                let _ = &panics;
+                note_d(reason, message);
+            });
+        }
 
         listeners.call(DeviceLostReason::Unknown, "lost");
         assert_eq!(*heard.lock().unwrap(), ["a", "b", "d", "c"]);
