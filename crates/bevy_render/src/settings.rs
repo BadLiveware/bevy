@@ -210,7 +210,9 @@ impl RenderResources {
             device.clone(),
             synchronous_pipeline_compilation,
         ));
-        render_world.insert_resource(DeviceErrorHandler::new(&device));
+        let error_handler = DeviceErrorHandler::new(&device);
+        render_world.insert_resource(error_handler.listeners());
+        render_world.insert_resource(error_handler);
         render_world.insert_resource(device);
         render_world.insert_resource(queue);
         render_world.insert_resource(render_adapter);

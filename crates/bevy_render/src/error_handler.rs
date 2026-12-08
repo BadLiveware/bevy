@@ -4,7 +4,7 @@ use bevy_ecs::{
     resource::Resource,
     world::{Mut, World},
 };
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use wgpu::ErrorSource;
 pub use wgpu_types::error::ErrorType;
 
@@ -112,11 +112,52 @@ pub(crate) enum RenderState {
 
 wgpu_wrapper!(struct WgpuError(wgpu::Error));
 
+/// A function told that the render device is lost: the reason, and wgpu's
+/// message.
+pub type DeviceLostListener = Box<dyn Fn(wgpu::DeviceLostReason, &str) + Send + Sync>;
+
+/// Functions called the moment the render device is lost, before the
+/// [`RenderErrorHandler`] hears of it (at the next frame's extract).
+///
+/// For work on the device that wgpu does not see (raw work sent beside
+/// it), which must stop, or end, before wgpu frees the memory it tracks:
+/// wgpu does that once its own queue is empty after the loss. wgpu calls
+/// the listeners from inside the call that lost the device, on that call's
+/// thread, and may hold its own locks meanwhile: a listener must not call
+/// wgpu, nor add a listener, only see to what is its own.
+///
+/// In the render world, made anew with each device: the listeners of one
+/// device are not carried over to the next.
+#[derive(Resource, Clone, Default)]
+pub struct DeviceLostListeners(Arc<Mutex<Vec<DeviceLostListener>>>);
+
+impl DeviceLostListeners {
+    /// Adds a listener, called after those added before it.
+    pub fn add(&self, listener: impl Fn(wgpu::DeviceLostReason, &str) + Send + Sync + 'static) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::new(listener));
+    }
+
+    fn call(&self, reason: wgpu::DeviceLostReason, message: &str) {
+        for listener in self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            listener(reason, message);
+        }
+    }
+}
+
 /// Resource to allow polling wgpu error handlers.
 #[derive(Resource)]
 pub(crate) struct DeviceErrorHandler {
     device_lost: Arc<Mutex<Option<(wgpu::DeviceLostReason, String)>>>,
     uncaptured: Arc<Mutex<Option<WgpuError>>>,
+    listeners: DeviceLostListeners,
 }
 
 impl DeviceErrorHandler {
@@ -124,15 +165,18 @@ impl DeviceErrorHandler {
     pub(crate) fn new(device: &RenderDevice) -> Self {
         let device_lost = Arc::new(Mutex::new(None));
         let uncaptured = Arc::new(Mutex::new(None));
+        let listeners = DeviceLostListeners::default();
         {
             // scoped clone to move into closures
             let device_lost = device_lost.clone();
             let uncaptured = uncaptured.clone();
+            let listeners = listeners.clone();
             let device = device.wgpu_device();
             // we log errors as soon as they are captured so they stay chronological in logs
             // and only keep the first error, as it often causes other errors downstream
             device.set_device_lost_callback(move |reason, str| {
                 bevy_log::error!("Caught DeviceLost error: {reason:?} {str}");
+                listeners.call(reason, &str);
                 assert!(device_lost.lock().unwrap().replace((reason, str)).is_none());
             });
             device.on_uncaptured_error(Arc::new(move |e| {
@@ -143,7 +187,13 @@ impl DeviceErrorHandler {
         Self {
             device_lost,
             uncaptured,
+            listeners,
         }
+    }
+
+    /// The listeners told at once when the device is lost.
+    pub(crate) fn listeners(&self) -> DeviceLostListeners {
+        self.listeners.clone()
     }
 
     /// Checks to see if any errors have been caught, and returns an appropriate `RenderState`
