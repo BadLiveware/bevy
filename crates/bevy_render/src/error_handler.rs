@@ -114,7 +114,7 @@ wgpu_wrapper!(struct WgpuError(wgpu::Error));
 
 /// A function told that the render device is lost: the reason, and wgpu's
 /// message.
-pub type DeviceLostListener = Box<dyn Fn(wgpu::DeviceLostReason, &str) + Send + Sync>;
+pub type DeviceLostListener = Arc<dyn Fn(wgpu::DeviceLostReason, &str) + Send + Sync>;
 
 /// Functions called the moment the render device is lost, before the
 /// [`RenderErrorHandler`] hears of it (at the next frame's extract).
@@ -124,29 +124,45 @@ pub type DeviceLostListener = Box<dyn Fn(wgpu::DeviceLostReason, &str) + Send + 
 /// wgpu does that once its own queue is empty after the loss. wgpu calls
 /// the listeners from inside the call that lost the device, on that call's
 /// thread, and may hold its own locks meanwhile: a listener must not call
-/// wgpu, nor add a listener, only see to what is its own.
+/// wgpu, only see to what is its own. A listener added once the device is
+/// lost is called at once, on the thread that adds it.
 ///
 /// In the render world, made anew with each device: the listeners of one
 /// device are not carried over to the next.
 #[derive(Resource, Clone, Default)]
-pub struct DeviceLostListeners(Arc<Mutex<Vec<DeviceLostListener>>>);
+pub struct DeviceLostListeners(Arc<Mutex<Listening>>);
+
+#[derive(Default)]
+struct Listening {
+    listeners: Vec<DeviceLostListener>,
+    /// The loss, once there is one.
+    lost: Option<(wgpu::DeviceLostReason, String)>,
+}
 
 impl DeviceLostListeners {
-    /// Adds a listener, called after those added before it.
+    /// Adds a listener, called after those added before it; at once where
+    /// the device is already lost.
     pub fn add(&self, listener: impl Fn(wgpu::DeviceLostReason, &str) + Send + Sync + 'static) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Box::new(listener));
+        let listener: DeviceLostListener = Arc::new(listener);
+        let lost = {
+            let mut listening = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            listening.listeners.push(listener.clone());
+            listening.lost.clone()
+        };
+        if let Some((reason, message)) = lost {
+            listener(reason, &message);
+        }
     }
 
+    /// Calls every listener added so far, outside the lock (a listener
+    /// may add another), and keeps the loss for those added later.
     fn call(&self, reason: wgpu::DeviceLostReason, message: &str) {
-        for listener in self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-        {
+        let listeners = {
+            let mut listening = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            listening.lost = Some((reason, message.to_owned()));
+            listening.listeners.clone()
+        };
+        for listener in listeners {
             listener(reason, message);
         }
     }
