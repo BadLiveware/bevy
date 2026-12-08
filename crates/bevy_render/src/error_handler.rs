@@ -124,8 +124,11 @@ pub type DeviceLostListener = Arc<dyn Fn(wgpu::DeviceLostReason, &str) + Send + 
 /// wgpu does that once its own queue is empty after the loss. wgpu calls
 /// the listeners from inside the call that lost the device, on that call's
 /// thread, and may hold its own locks meanwhile: a listener must not call
-/// wgpu, only see to what is its own. A listener added once the device is
-/// lost is called at once, on the thread that adds it.
+/// wgpu, only see to what is its own. Each is called once, and let go
+/// after. A listener added once the device is lost is called at once, on
+/// the thread that adds it; one added while the listeners are being
+/// called (by one of them, or on another thread) is called after them, on
+/// the thread calling them.
 ///
 /// In the render world, made anew with each device: the listeners of one
 /// device are not carried over to the next.
@@ -134,37 +137,69 @@ pub struct DeviceLostListeners(Arc<Mutex<Listening>>);
 
 #[derive(Default)]
 struct Listening {
+    /// The listeners not yet called.
     listeners: Vec<DeviceLostListener>,
     /// The loss, once there is one.
     lost: Option<(wgpu::DeviceLostReason, String)>,
+    /// Whether the listeners are being called.
+    calling: bool,
 }
 
 impl DeviceLostListeners {
-    /// Adds a listener, called after those added before it; at once where
-    /// the device is already lost.
+    /// Adds a listener, called after those added before it. Where the
+    /// device is already lost, it is called at once; while the listeners
+    /// are being called, after them.
     pub fn add(&self, listener: impl Fn(wgpu::DeviceLostReason, &str) + Send + Sync + 'static) {
         let listener: DeviceLostListener = Arc::new(listener);
         let lost = {
             let mut listening = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            listening.listeners.push(listener.clone());
-            listening.lost.clone()
+            match &listening.lost {
+                Some(lost) if !listening.calling => Some(lost.clone()),
+                _ => {
+                    listening.listeners.push(listener.clone());
+                    None
+                }
+            }
         };
         if let Some((reason, message)) = lost {
-            listener(reason, &message);
+            call_listener(&listener, reason, &message);
         }
     }
 
-    /// Calls every listener added so far, outside the lock (a listener
-    /// may add another), and keeps the loss for those added later.
+    /// Calls each listener in the order they were added, outside the lock
+    /// (a listener may add another, called after them), and lets them go;
+    /// keeps the loss for those added later.
     fn call(&self, reason: wgpu::DeviceLostReason, message: &str) {
-        let listeners = {
+        {
             let mut listening = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             listening.lost = Some((reason, message.to_owned()));
-            listening.listeners.clone()
-        };
-        for listener in listeners {
-            listener(reason, message);
+            listening.calling = true;
         }
+        loop {
+            let listeners = {
+                let mut listening = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                let listeners = core::mem::take(&mut listening.listeners);
+                listening.calling = !listeners.is_empty();
+                listeners
+            };
+            if listeners.is_empty() {
+                return;
+            }
+            for listener in listeners {
+                call_listener(&listener, reason, message);
+            }
+        }
+    }
+}
+
+/// Calls one listener: one that panics is logged, and does not keep the
+/// others, or the [`RenderErrorHandler`], from hearing of the loss.
+fn call_listener(listener: &DeviceLostListener, reason: wgpu::DeviceLostReason, message: &str) {
+    let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        listener(reason, message);
+    }));
+    if called.is_err() {
+        bevy_log::error!("A device-lost listener panicked");
     }
 }
 
@@ -298,5 +333,53 @@ pub(crate) fn update_state(main_world: &mut World, render_world: &mut World) {
     // Put the state back if we didn't set a new one
     if render_world.get_resource::<RenderState>().is_none() {
         render_world.insert_resource(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeviceLostListeners;
+    use alloc::sync::Arc;
+    use std::sync::Mutex;
+    use wgpu::DeviceLostReason;
+
+    #[test]
+    fn device_lost_listeners_heard_once_in_order() {
+        let listeners = DeviceLostListeners::default();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let note = |name: &'static str| {
+            let heard = heard.clone();
+            move |_: DeviceLostReason, _: &str| heard.lock().unwrap().push(name)
+        };
+        let held = Arc::new(());
+        {
+            let listeners_in = listeners.clone();
+            let note_c = note("c");
+            let note_a = note("a");
+            let held = held.clone();
+            listeners.add(move |reason, message| {
+                let _ = &held;
+                note_a(reason, message);
+                // Added while the listeners are being called: after them.
+                listeners_in.add(note_c.clone());
+            });
+        }
+        {
+            let note_b = note("b");
+            listeners.add(move |reason, message| {
+                note_b(reason, message);
+                panic!("a listener that panics");
+            });
+        }
+        listeners.add(note("d"));
+
+        listeners.call(DeviceLostReason::Unknown, "lost");
+        assert_eq!(*heard.lock().unwrap(), ["a", "b", "d", "c"]);
+        // Let go once called.
+        assert_eq!(Arc::strong_count(&held), 1);
+
+        // Added once the device is lost: called at once.
+        listeners.add(note("e"));
+        assert_eq!(*heard.lock().unwrap(), ["a", "b", "d", "c", "e"]);
     }
 }
