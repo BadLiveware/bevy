@@ -201,21 +201,32 @@ impl DeviceLostListeners {
     }
 }
 
-/// Calls one listener and lets it go: one that panics, in its call or as it
-/// is dropped, is logged, and does not keep the others, or the
+/// Calls one listener and lets it go: one that panics, in its call, as it
+/// is dropped, or both, is logged, and does not keep the others, or the
 /// [`RenderErrorHandler`], from hearing of the loss.
 fn call_listener(listener: DeviceLostListener, reason: wgpu::DeviceLostReason, message: &str) {
-    // (Moved in, so that it is dropped inside the call too.)
-    let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+    // (Called by reference, and dropped after, each guarded: a drop that
+    // panicked while the call's panic unwound would abort.)
+    let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         listener(reason, message);
     }));
     if let Err(payload) = called {
         bevy_log::error!("A device-lost listener panicked");
-        // (A payload that panics as it is dropped is forgotten.)
-        if let Err(again) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            drop(payload);
-        })) {
-            core::mem::forget(again);
+        drop_guarded(payload);
+    }
+    if !drop_guarded(listener) {
+        bevy_log::error!("A device-lost listener panicked as it was let go");
+    }
+}
+
+/// Drops `value`, catching a panic in its drop (whose own payload is
+/// forgotten): whether it dropped without one.
+fn drop_guarded<T>(value: T) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(value))) {
+        Ok(()) => true,
+        Err(payload) => {
+            core::mem::forget(payload);
+            false
         }
     }
 }
@@ -388,19 +399,27 @@ mod tests {
                 panic!("a listener that panics");
             });
         }
-        {
-            // One that panics as it is let go.
-            struct PanicsOnDrop;
-            impl Drop for PanicsOnDrop {
-                fn drop(&mut self) {
-                    panic!("a listener that panics as it is let go");
-                }
+        // One that panics as it is let go, and one that panics in its call
+        // and again as it is let go.
+        struct PanicsOnDrop;
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("a listener that panics as it is let go");
             }
+        }
+        {
             let note_d = note("d");
             let panics = PanicsOnDrop;
             listeners.add(move |reason, message| {
                 let _ = &panics;
                 note_d(reason, message);
+            });
+        }
+        {
+            let panics = PanicsOnDrop;
+            listeners.add(move |_, _| {
+                let _ = &panics;
+                panic!("a listener that panics in its call");
             });
         }
 
